@@ -1,2 +1,91 @@
-# lineageos-23.2-gsi-libhwui-fix
-Unofficial patched build of MisterZtr LineageOS 23.2 GSI v2026.05.24 (vanilla, ext4, arm64) with one byte changed in /system/lib64/libhwui.so so the F_SEAL_FUTURE_WRITE memfd seal works on a 4.9 kernel
+# LineageOS 23.2 GSI (v2026.05.24, vanilla/ext4, arm64) with the libhwui memfd seal fix
+
+An unofficial, one-byte-patched copy of MisterZtr's LineageOS 23.2 GSI for Android 16
+QPR2, republished so that flashing the image again keeps a fix that otherwise lives in a
+Magisk module on the device.
+
+This repository is not LineageOS, and it is not MisterZtr's project. The image is his
+release `v2026.05.24-lineage23.2`, vanilla, ext4, arm64 (system image only), taken from
+his SourceForge project (`misterztr-gsi`, `LineageOS/Android 16/`), with exactly one byte
+changed. Everything else in the image is byte-for-byte what he shipped.
+
+## Why
+
+Android 16 QPR's hwui no longer asks libcutils for an ashmem region when it parcels a
+bitmap. It creates its own `memfd` and seals it with `F_SEAL_FUTURE_WRITE`. Kernels before
+6.7 refuse that seal (kernel bugzilla 217238), and because hwui now makes the memfd itself,
+the older libcutils safety probe never runs. On a 4.9 kernel the result is a crash when an
+immutable bitmap is parceled, for example when Settings tries to show or set a user profile
+photo.
+
+## The change
+
+In `/system/lib64/libhwui.so` (BuildID `b3a37b0cafb90d3ff26f50e820afcfba`), function
+`writeBlob()`:
+
+| | |
+| --- | --- |
+| instruction | `mov w8, #0x16` at file offset `0x5ba21c` |
+| byte changed | file offset `0x5ba21d` (imm16 low byte) |
+| before → after | `0x02` → `0x00` |
+| result | `mov w8, #6` |
+
+`0x16` is `F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE`. `0x6` is
+`F_SEAL_GROW | F_SEAL_SHRINK`, which a 4.9 kernel accepts. Nothing else in the library,
+and nothing else in the image, changes.
+
+## Hashes
+
+| object | sha256 |
+| --- | --- |
+| `libhwui.so`, as shipped in this build | `40524b354fe4c14e42a2580dda763d0a9616d7f18f50f247d2e4404830e4ca58` |
+| `libhwui.so`, patched | `14129cc56abdfc300ecfd264a393fdb277a67b26dbffb6818694d913b6b6a544` |
+| system image, unpatched | `7b9ba62e8b48b6e40432be949ae0858a8971175c79502550e74691222d3889ff` |
+| system image, patched (this release) | `fe7bb7f633528ef93aaad7a7b23278960600422946910770593b00a1006fe7d1` |
+
+The patched image is the unpatched image with exactly one byte changed, at image offset
+`994148893` (`0x3b41821d`).
+
+## Release asset
+
+`LineageOS-23.2-20260524-VANILLA-EXT4-GSI-libhwui-fix.img.xz`: 962,242,344 bytes,
+sha256 `521ca27155892dfee43e1a208241d9e6c71bc7d9fb437d8d5b7f48f86a48a2ca`.
+
+GitHub caps a single release asset at 2 GiB and the raw image is 2,733,260,800 bytes, so
+it is xz-compressed. To flash:
+
+```
+xz -d LineageOS-23.2-20260524-VANILLA-EXT4-GSI-libhwui-fix.img.xz
+sha256sum LineageOS-23.2-20260524-VANILLA-EXT4-GSI-libhwui-fix.img
+# expect fe7bb7f633528ef93aaad7a7b23278960600422946910770593b00a1006fe7d1
+```
+
+Then flash `system.img` exactly as you would the upstream build. The flashing procedure is
+unchanged; only one byte inside the system image differs.
+
+## Rebuilding the patch for a newer release
+
+`patch-libhwui-seal.sh` applies the same byte change to an ext4 system image in place,
+without mounting it:
+
+```
+./patch-libhwui-seal.sh system.img
+```
+
+It refuses to run unless `libhwui.so` in the image hashes to
+`40524b35…0e4ca58`, and it verifies the patched library against `14129cc5…b6b6a544`
+afterwards. That guard is the point: this patch is tied to this one build, and the offset
+means nothing in a different one. For a newer MisterZtr release, check the new library's
+`writeBlob()` disassembly for the `mov w8, #0x16` / `csel w2, w9, w8, ne` pair, find its
+offset, and update the three constants at the top of the script.
+
+## Caveats
+
+- One device with a 4.9 kernel was tested, and the fix is confirmed there: Settings opens
+  and a profile photo can be set. Nothing else was exercised.
+- The image is otherwise untouched, including its verity/AVB state. If this build boots on
+  your device, this one does too.
+- If anything misbehaves, flash the upstream image from MisterZtr's release again; nothing
+  outside the image is modified.
+- No license is granted by this repository. The image is MisterZtr's build of LineageOS;
+  it is redistributed here with one byte changed, for one device.
