@@ -75,7 +75,8 @@ jobs:
       - name: Verify source library and apply the one-byte patch
         run: |
           set -euo pipefail
-          ./patch-libhwui-seal.sh "$IMG" | tee patch.log
+          chmod +x patch-libhwui-seal.sh
+          bash ./patch-libhwui-seal.sh "$IMG" | tee patch.log
           grep -q "${{ inputs.expected_patched_lib_sha }}" patch.log
 
       - name: Verify patched image hash
