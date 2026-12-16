@@ -202,6 +202,12 @@ case("a 32-bit ands that does not write wzr: refused", elf(code), want_error="no
 code, sites = library(1, middle=struct.pack("<I", 0x31000001))
 case("a flag-setting instruction before the csel: refused", elf(code), want_error="not a mov-immediate")
 
+code, sites = library(1, middle=struct.pack("<I", 0x52808008))
+case("a middle mov that writes w8: refused", elf(code), want_error="writes w8")
+
+code, sites = library(1, middle=struct.pack("<I", 0x52808009))
+case("a middle mov that writes w9: refused", elf(code), want_error="writes w9")
+
 code, sites = library(1, lead=2)
 case("site at an offset that is not 4-byte aligned: refused", elf(code), want_error="not 4-byte aligned")
 

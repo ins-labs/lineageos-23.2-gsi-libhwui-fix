@@ -17,7 +17,9 @@ all of these hold:
   * the `csel w2, w9, w8, ne` that picks between the two seal values sits at an
     aligned offset 8, 12 or 16 bytes after it;
   * the instruction before the site is an `ands`/`tst` immediate, the compare
-    that sets the condition the csel reads; and
+    that sets the condition the csel reads;
+  * anything between the two movs and the csel is a mov-immediate that sets no
+    flags and writes neither w8 nor w9, the two registers the csel reads; and
   * the instruction after the csel is a `bl`, the call the seal value is passed
     to.
 
@@ -61,6 +63,8 @@ PHDR_SIZE = 56
 ANDS_IMM_MASK = 0xFF800000
 ANDS_IMM = 0x72000000
 WZR = 31
+# w8 holds the seal value and w9 the alternative; the csel chooses between them
+SEAL_REGISTERS = (8, 9)
 # the immediate forms that write a register and set no flags: movz, movn, movk
 # and orr-immediate, which is how a compiler writes `mov wN, #imm`
 NO_FLAG_IMM = (0x52800000, 0x12800000, 0x72800000, 0x32000000)
@@ -217,6 +221,17 @@ def check_site(data, site, segments):
                 "the instruction at 0x%x between the seal value and the csel is %s, "
                 "not a mov-immediate; anything that sets flags there would make a "
                 "lookalike indistinguishable" % (offset, "missing" if middle is None else "0x%08x" % middle)
+            )
+        # the csel reads w8 and w9. A write to either of them here would be the
+        # value the csel actually picks, so the byte this patch changes would
+        # have no effect on anything, and every check afterwards would agree
+        # with a patch that does nothing.
+        destination = middle & 0x1F
+        if destination in SEAL_REGISTERS:
+            return (
+                "the instruction at 0x%x between the seal value and the csel writes "
+                "w%d, one of the two registers the csel reads: the patch would have "
+                "no effect" % (offset, destination)
             )
 
     after = word_at(data, site + delta + INSN)

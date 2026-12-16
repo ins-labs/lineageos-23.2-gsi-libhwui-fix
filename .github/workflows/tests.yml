@@ -29,6 +29,18 @@ jobs:
       - name: Patch target locator
         run: python3 scripts/test-libhwui-seal-target.py
 
+      - name: Install 7-Zip for the archive cases
+        run: |
+          set -euo pipefail
+          # the archive cases build real archives and fail rather than skip when
+          # 7z is missing, so it is installed here instead of being hoped for
+          if ! command -v 7z >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq p7zip-full
+          fi
+          command -v 7z
+          7z | head -2
+
       - name: Archive entry checks
         run: python3 scripts/test-check-archive-listing.py
 
