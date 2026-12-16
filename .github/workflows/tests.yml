@@ -1,0 +1,31 @@
+name: Tests
+
+# The watcher's decision is the one thing here that can go wrong quietly: too
+# eager and it rebuilds the same upstream build every day, too shy and it never
+# fires. scripts/test-watch-upstream.py pins both directions. Free on a public
+# repo: standard GitHub-hosted runners only.
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Watch-upstream decisions
+        run: python3 scripts/test-watch-upstream.py
+
+      - name: Scripts parse
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/*.py
+          bash -n patch-libhwui-seal.sh

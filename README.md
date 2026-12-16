@@ -74,10 +74,50 @@ without mounting it:
 
 It refuses to run unless `libhwui.so` in the image hashes to
 `40524b35…0e4ca58`, and it verifies the patched library against `14129cc5…b6b6a544`
-afterwards. That guard is the point: this patch is tied to this one build, and the offset
-means nothing in a different one. For a newer MisterZtr release, check the new library's
-`writeBlob()` disassembly for the `mov w8, #0x16` / `csel w2, w9, w8, ne` pair, find its
-offset, and update the three constants at the top of the script.
+afterwards. That guard is the point: in that mode the patch is tied to this one build, and
+the offset means nothing in a different one.
+
+For a newer MisterZtr release, run it in derive mode instead:
+
+```
+./patch-libhwui-seal.sh --derive system.img
+```
+
+It finds the target in the image's own library rather than trusting the constants. The
+search is for the instruction sequence the compiler emits in that function:
+
+```
+mov  w8, #0x16        c8 02 80 52
+mov  w9, #0x6         c9 00 80 52
+csel w2, w9, w8, ne   22 11 88 1a   (within the next 20 bytes)
+```
+
+`mov w8, #0x16` on its own is not unique: it appears 46 times in the v2026.05.24 library.
+The whole sequence appears exactly once, so there is nothing to choose between. Zero
+matches or more than one is a hard failure, and the patched library must differ from the
+original in exactly one byte. The before and after hashes are taken from that image and
+printed to the log, because a new build has no hashes yet to compare against.
+
+## Automatic rebuilds
+
+`.github/workflows/watch-upstream.yml` runs daily and does the first half of that loop on
+its own. It reads MisterZtr's `LineageOS/Android 16/` folder through SourceForge's RSS
+feed, takes the newest `LineageOS-23.2-<date>-VANILLA-EXT4-GSI.7z`, and compares it with
+the newest build this repository has published.
+
+If upstream has not moved, the run reads two lists and ends: no build, no release, no
+notification. If it has moved, the watcher calls `build-release.yml`, which downloads the
+new image, derives the patch target in derive mode, compresses, and publishes a release
+tagged `v<YYYY.MM.DD>-lineage23.2-libhwui1`. That release is what GitHub emails to
+watchers of the repository's releases, and its notes name the upstream build id and md5.
+
+There is no state file. The baseline is the newest release tag that names an upstream
+build, and the md5 of the upstream file is kept in that release's notes, so a same-date
+republish upstream is still noticed. A failed build leaves no release, so the next run
+tries again; a successful one leaves a release, so the next run finds nothing to do.
+
+What it does not do: it never flashes anything, it never accepts the Pixel 9a OTA, and it
+cannot certify the device. The flash stays a manual `fastboot` step.
 
 ## Caveats
 

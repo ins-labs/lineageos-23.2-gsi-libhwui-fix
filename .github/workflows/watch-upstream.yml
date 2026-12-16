@@ -1,0 +1,97 @@
+name: Watch upstream GSI for a new build
+
+# Daily: read MisterZtr's SourceForge folder for the LineageOS 23.2 vanilla-ext4
+# arm64 GSI, compare the newest build there with the newest build this repository
+# has published, and hand a newer one to build-release.yml.
+#
+# Nothing changed upstream is the normal outcome: the run reads two lists, decides
+# there is nothing to do, and ends without a release.
+#
+# The comparison has no state file to drift. The baseline is the newest release
+# whose tag names an upstream build (vYYYY.MM.DD-lineage23.2-libhwuiN), and that
+# release's notes carry the upstream file's md5, so a same-date republish upstream
+# is still noticed. A failed build leaves no release, so the next run tries again;
+# a successful one leaves a release, so the next run finds nothing to do.
+#
+# SourceForge has no webhook, so this is a schedule rather than an event. If a run
+# cannot read upstream, or the build fails, the run fails and GitHub says so.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: watch-upstream
+  cancel-in-progress: false
+
+# the called build publishes the release; this workflow itself only reads
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      newer: ${{ steps.decide.outputs.newer }}
+      build_id: ${{ steps.decide.outputs.build_id }}
+      md5: ${{ steps.decide.outputs.md5 }}
+      source_url: ${{ steps.decide.outputs.source_url }}
+      tag: ${{ steps.decide.outputs.tag }}
+      title: ${{ steps.decide.outputs.title }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the upstream release list
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 5 \
+            -o "$RUNNER_TEMP/upstream.xml" \
+            'https://sourceforge.net/projects/misterztr-gsi/rss?path=/LineageOS/Android%2016'
+          ls -l "$RUNNER_TEMP/upstream.xml"
+
+      - name: Read what this repository has published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-delay 5 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -o "$RUNNER_TEMP/releases.json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases?per_page=100"
+
+      - name: Decide whether to build
+        id: decide
+        run: |
+          set -euo pipefail
+          python3 scripts/watch-upstream.py \
+            "$RUNNER_TEMP/upstream.xml" "$RUNNER_TEMP/releases.json" >> "$GITHUB_OUTPUT"
+
+      - name: Write the run summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "### Upstream check"
+            echo ""
+            echo "- upstream newest: \`${{ steps.decide.outputs.build_id }}\` (md5 \`${{ steps.decide.outputs.md5 }}\`)"
+            echo "- build needed: \`${{ steps.decide.outputs.newer }}\`"
+            if [ "${{ steps.decide.outputs.newer }}" = "true" ]; then
+              echo "- would publish \`${{ steps.decide.outputs.tag }}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: check
+    if: needs.check.outputs.newer == 'true'
+    uses: ./.github/workflows/build-release.yml
+    with:
+      source_url: ${{ needs.check.outputs.source_url }}
+      tag: ${{ needs.check.outputs.tag }}
+      title: ${{ needs.check.outputs.title }}
+      expected_lib_sha: ''
+      expected_patched_lib_sha: ''
+      expected_image_sha: ''
+      upstream_build_id: ${{ needs.check.outputs.build_id }}
+      upstream_md5: ${{ needs.check.outputs.md5 }}
