@@ -108,13 +108,21 @@ the newest build this repository has published.
 If upstream has not moved, the run reads two lists and ends: no build, no release, no
 notification. If it has moved, the watcher calls `build-release.yml`, which downloads the
 new image, derives the patch target in derive mode, compresses, and publishes a release
-tagged `v<YYYY.MM.DD>-lineage23.2-libhwui1`. That release is what GitHub emails to
+tagged `v<YYYY.MM.DD>-lineage23.2-libhwuiN`. That release is what GitHub emails to
 watchers of the repository's releases, and its notes name the upstream build id and md5.
 
 There is no state file. The baseline is the newest release tag that names an upstream
-build, and the md5 of the upstream file is kept in that release's notes, so a same-date
-republish upstream is still noticed. A failed build leaves no release, so the next run
-tries again; a successful one leaves a release, so the next run finds nothing to do.
+build, and the md5 of the upstream file is kept in that release's notes. A failed build
+leaves no release, so the next run tries again; a successful one leaves a release, so the
+next run finds nothing to do.
+
+`N` is a counter, not a build number: a normal new upstream date publishes as `libhwui1`,
+and if upstream republishes the same date with a different file, that publishes as
+`libhwui2` instead of colliding with the release it supersedes.
+
+A run that cannot read upstream, or whose build fails, opens (or reopens, or comments on)
+an issue titled `Upstream watcher failed`, with the run link. A red mark in Actions that
+nobody opens is the realistic failure mode otherwise.
 
 What it does not do: it never flashes anything, it never accepts the Pixel 9a OTA, and it
 cannot certify the device. The flash stays a manual `fastboot` step.

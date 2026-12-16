@@ -14,8 +14,8 @@
 #
 # Usage:  ./patch-libhwui-seal.sh system.img
 #         ./patch-libhwui-seal.sh --derive system.img
-# Needs:  debugfs (e2fsprogs), sha256sum, python3. Runs as an ordinary user, no
-#         mount. The image is patched in place; keep a copy of the original first.
+# Needs:  debugfs (e2fsprogs), sha256sum, od, python3. Runs as an ordinary user,
+#         no mount. The image is patched in place; keep a copy of the original.
 #
 # Two modes:
 #
@@ -24,9 +24,15 @@
 #   --derive  Any build of the same GSI. The target is located in the image's own
 #             library by its instruction sequence (scripts/libhwui-seal-target.py),
 #             which has to match exactly once, and the before/after hashes are
-#             taken from this image instead of being compared with constants. The
-#             patched library must differ from the original in exactly one byte.
+#             taken from this image instead of being compared with constants.
+#             The count of bare `mov w8, #0x16` instructions has to stay inside a
+#             band around the 46 this library has, so a library that is not this
+#             library at all stops the run instead of being patched.
 #             Prints `derived: KEY=value` lines for the build log.
+#
+# Both modes finish by re-reading the instruction from the patched image and
+# checking it is `mov w8, #6` followed by the untouched `mov w9, #6`, so a write
+# to the wrong place cannot pass as success.
 
 set -euo pipefail
 
@@ -42,6 +48,12 @@ ORIG_SHA=40524b354fe4c14e42a2580dda763d0a9616d7f18f50f247d2e4404830e4ca58
 PATCHED_SHA=14129cc56abdfc300ecfd264a393fdb277a67b26dbffb6818694d913b6b6a544
 TARGET=$((0x5ba21d))
 BLOCK_SIZE=4096
+# `mov w8, #0x16` appears 46 times in the v2026.05.24 library. The band is wide
+# on purpose: it only has to catch a library that is a different animal.
+BARE_MIN=20
+BARE_MAX=100
+# after the patch: `mov w8, #6` then the untouched `mov w9, #6`
+PATCHED_BYTES=c8008052c9008052
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -50,16 +62,22 @@ debugfs -R "dump $LIB_PATH $work/libhwui.so" "$IMG" >/dev/null 2>&1
 
 if [ "$DERIVE" = 1 ]; then
   found=$(python3 "$(dirname "$0")/scripts/libhwui-seal-target.py" "$work/libhwui.so")
-  TARGET=${found%% *}
-  ORIG_SHA=${found##* }
-  case "$TARGET" in
+  read -r TARGET ORIG_SHA BARE_COUNT <<< "$found"
+  case "$TARGET$BARE_COUNT" in
     ''|*[!0-9]*)
-      echo "derive failed: the target locator printed no offset" >&2
+      echo "derive failed: the target locator printed %r" >&2
       exit 1
       ;;
   esac
+  if [ "$BARE_COUNT" -lt "$BARE_MIN" ] || [ "$BARE_COUNT" -gt "$BARE_MAX" ]; then
+    echo "refusing to patch: the library holds $BARE_COUNT 'mov w8, #0x16' instructions," >&2
+    echo "outside the $BARE_MIN-$BARE_MAX band this patch expects (v2026.05.24 has 46)." >&2
+    echo "this does not look like the library this patch was written for." >&2
+    exit 1
+  fi
   echo "derived target: $LIB_PATH file offset $TARGET (0x$(printf '%x' "$TARGET"))"
   echo "derived source library sha256: $ORIG_SHA"
+  echo "derived 'mov w8, #0x16' occurrences: $BARE_COUNT"
 else
   got=$(sha256sum "$work/libhwui.so" | cut -d' ' -f1)
   if [ "$got" != "$ORIG_SHA" ]; then
@@ -90,6 +108,15 @@ dd if=/dev/zero of="$IMG" bs=1 count=1 seek="$phys" conv=notrunc status=none
 
 debugfs -R "dump $LIB_PATH $work/patched.so" "$IMG" >/dev/null 2>&1
 got=$(sha256sum "$work/patched.so" | cut -d' ' -f1)
+
+# read the instruction back out of the image, rather than trusting the write
+bytes=$(od -An -tx1 -j $((TARGET - 1)) -N 8 "$work/patched.so" | tr -d ' \n')
+if [ "$bytes" != "$PATCHED_BYTES" ]; then
+  echo "patch failed: the bytes at the target read $bytes, expected $PATCHED_BYTES" >&2
+  echo "(expected 'mov w8, #6' followed by the untouched 'mov w9, #6')" >&2
+  exit 1
+fi
+echo "verified at the target: $bytes"
 
 if [ "$DERIVE" = 1 ]; then
   changed=$( (cmp -l "$work/libhwui.so" "$work/patched.so" || true) | wc -l )

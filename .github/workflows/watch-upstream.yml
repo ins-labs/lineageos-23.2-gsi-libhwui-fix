@@ -10,11 +10,14 @@ name: Watch upstream GSI for a new build
 # The comparison has no state file to drift. The baseline is the newest release
 # whose tag names an upstream build (vYYYY.MM.DD-lineage23.2-libhwuiN), and that
 # release's notes carry the upstream file's md5, so a same-date republish upstream
-# is still noticed. A failed build leaves no release, so the next run tries again;
-# a successful one leaves a release, so the next run finds nothing to do.
+# is still noticed, and publishes under the next libhwui counter instead of
+# colliding with the release it supersedes. A failed build leaves no release, so
+# the next run tries again; a successful one leaves a release, so the next run
+# finds nothing to do.
 #
 # SourceForge has no webhook, so this is a schedule rather than an event. If a run
-# cannot read upstream, or the build fails, the run fails and GitHub says so.
+# cannot read upstream, or the build fails, the run fails and GitHub says so, and
+# the last job opens an issue so the failure reaches a person rather than a log.
 
 on:
   schedule:
@@ -25,13 +28,17 @@ concurrency:
   group: watch-upstream
   cancel-in-progress: false
 
-# the called build publishes the release; this workflow itself only reads
+# the called build publishes the release, so the token has to carry contents:
+# write at workflow level; the check job that parses upstream XML narrows it back
+# to read-only below
 permissions:
   contents: write
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       newer: ${{ steps.decide.outputs.newer }}
       build_id: ${{ steps.decide.outputs.build_id }}
@@ -62,23 +69,28 @@ jobs:
             "https://api.github.com/repos/$GITHUB_REPOSITORY/releases?per_page=100"
 
       - name: Decide whether to build
-        id: decide
         run: |
           set -euo pipefail
           python3 scripts/watch-upstream.py \
             "$RUNNER_TEMP/upstream.xml" "$RUNNER_TEMP/releases.json" >> "$GITHUB_OUTPUT"
+        id: decide
 
       - name: Write the run summary
         if: always()
+        env:
+          BUILD_ID: ${{ steps.decide.outputs.build_id }}
+          MD5: ${{ steps.decide.outputs.md5 }}
+          NEWER: ${{ steps.decide.outputs.newer }}
+          TAG: ${{ steps.decide.outputs.tag }}
         run: |
           set -euo pipefail
           {
             echo "### Upstream check"
             echo ""
-            echo "- upstream newest: \`${{ steps.decide.outputs.build_id }}\` (md5 \`${{ steps.decide.outputs.md5 }}\`)"
-            echo "- build needed: \`${{ steps.decide.outputs.newer }}\`"
-            if [ "${{ steps.decide.outputs.newer }}" = "true" ]; then
-              echo "- would publish \`${{ steps.decide.outputs.tag }}\`"
+            echo "- upstream newest: \`$BUILD_ID\` (md5 \`$MD5\`)"
+            echo "- build needed: \`$NEWER\`"
+            if [ "$NEWER" = "true" ]; then
+              echo "- would publish \`$TAG\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -95,3 +107,53 @@ jobs:
       expected_image_sha: ''
       upstream_build_id: ${{ needs.check.outputs.build_id }}
       upstream_md5: ${{ needs.check.outputs.md5 }}
+
+  report-failure:
+    needs: [check, build]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Open or update the watcher failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title='Upstream watcher failed'
+          gh issue list --repo "$GITHUB_REPOSITORY" --state all --limit 200 \
+            --json number,title,state > "$RUNNER_TEMP/issues.json"
+          found=$(python3 - "$title" "$RUNNER_TEMP/issues.json" <<'PY'
+          import json, sys
+          title, path = sys.argv[1], sys.argv[2]
+          matches = [i for i in json.load(open(path)) if i["title"] == title]
+          if not matches:
+              print("")
+          else:
+              first = sorted(matches, key=lambda i: i["number"])[0]
+              print("%d %s" % (first["number"], first["state"]))
+          PY
+          )
+          body="$RUNNER_TEMP/body.md"
+          {
+            echo "The scheduled upstream check failed. Nothing was published from this run."
+            echo ""
+            echo "- run: $RUN_URL"
+            echo "- date: $(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo ""
+            echo "Read the run log for which step stopped it: an unreadable upstream feed,"
+            echo "a library the patch does not understand, or a failed build."
+          } > "$body"
+
+          if [ -z "$found" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body"
+            exit 0
+          fi
+          number=${found%% *}
+          state=${found##* }
+          if [ "$state" = "CLOSED" ]; then
+            gh issue reopen --repo "$GITHUB_REPOSITORY" "$number"
+          fi
+          gh issue comment --repo "$GITHUB_REPOSITORY" "$number" --body-file "$body"

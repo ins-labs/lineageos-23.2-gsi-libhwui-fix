@@ -24,6 +24,9 @@ jobs:
       - name: Watch-upstream decisions
         run: python3 scripts/test-watch-upstream.py
 
+      - name: Patch target locator
+        run: python3 scripts/test-libhwui-seal-target.py
+
       - name: Scripts parse
         run: |
           set -euo pipefail

@@ -8,6 +8,7 @@ directory, runs the watcher, and checks the output lines and the exit status.
 No network, no GitHub, no build.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -27,19 +28,20 @@ RSS_TAIL = """  </channel>
 """
 
 
-def item(build_id, variant, fs, md5="0" * 32, size="1167859370"):
+def item(build_id, variant, fs, md5="0" * 32, size="1167859370", link=None):
     name = "LineageOS-23.2-%s-%s-%s-GSI.7z" % (build_id, variant, fs)
-    url = (
-        "https://sourceforge.net/projects/misterztr-gsi/files/LineageOS/"
-        "Android%2016/" + name + "/download"
-    )
+    if link is None:
+        link = (
+            "https://sourceforge.net/projects/misterztr-gsi/files/LineageOS/"
+            "Android%2016/" + name + "/download"
+        )
     return """    <item>
       <title><![CDATA[/LineageOS/Android 16/%s]]></title>
       <link>%s</link>
       <description><![CDATA[/LineageOS/Android 16/%s]]></description>
       <media:content url="%s" filesize="%s"><media:hash algo="md5">%s</media:hash></media:content>
     </item>
-""" % (name, url, name, url, size, md5)
+""" % (name, link, name, link, size, md5)
 
 
 def rss(*items):
@@ -87,7 +89,7 @@ case(
 )
 
 case(
-    "upstream publishes a newer date: build it",
+    "upstream publishes a newer date: build it as libhwui1",
     rss(*DEFAULT_ITEMS, item("20260612", "VANILLA", "EXT4", md5="e" * 32)),
     [release("v2026.05.24-lineage23.2-libhwui1", notes())],
     0,
@@ -95,11 +97,22 @@ case(
 )
 
 case(
-    "upstream republishes the same date with a different file: build it",
+    "upstream republishes the same date with a different file: build it as libhwui2",
     rss(*DEFAULT_ITEMS),
     [release("v2026.05.24-lineage23.2-libhwui1", notes(md5="f" * 32))],
     0,
-    {"newer": "true", "build_id": "20260524"},
+    {"newer": "true", "build_id": "20260524", "tag": "v2026.05.24-lineage23.2-libhwui2"},
+)
+
+case(
+    "a third republish of the same date goes to libhwui3",
+    rss(*DEFAULT_ITEMS),
+    [
+        release("v2026.05.24-lineage23.2-libhwui2", notes(md5="f" * 32)),
+        release("v2026.05.24-lineage23.2-libhwui1", notes(md5="1" * 32)),
+    ],
+    0,
+    {"newer": "true", "tag": "v2026.05.24-lineage23.2-libhwui3"},
 )
 
 case(
@@ -138,6 +151,14 @@ case(
 )
 
 case(
+    "a tag with trailing text is not one of ours",
+    rss(*DEFAULT_ITEMS),
+    [release("v2026.05.24-lineage23.2-libhwui1-extra", notes(md5="a" * 32))],
+    0,
+    {"newer": "true", "tag": "v2026.05.24-lineage23.2-libhwui1"},
+)
+
+case(
     "only gapps and erofs builds upstream: fail loudly",
     rss(
         item("20260524", "GAPPS", "EXT4", md5="c" * 32),
@@ -172,6 +193,30 @@ case(
     {},
 )
 
+case(
+    "an md5 that is not a hex digest: fail loudly",
+    rss(item("20260524", "VANILLA", "EXT4", md5="not-a-hex-digest")),
+    [release("v2026.05.24-lineage23.2-libhwui1", notes())],
+    2,
+    {},
+)
+
+case(
+    "a feed link that is not the expected download URL: fail loudly",
+    rss(item("20260524", "VANILLA", "EXT4", md5="a" * 32, link="https://example.invalid/x.7z")),
+    [release("v2026.05.24-lineage23.2-libhwui1", notes())],
+    2,
+    {},
+)
+
+case(
+    "a release list at the page limit: fail loudly rather than compare a partial list",
+    rss(*DEFAULT_ITEMS),
+    [release("v2026.05.%02d-lineage23.2-libhwui1" % (i % 28 + 1), notes()) for i in range(100)],
+    2,
+    {},
+)
+
 
 def run_case(name, upstream_xml, releases, want_exit, want):
     with tempfile.TemporaryDirectory() as tmp:
@@ -183,8 +228,6 @@ def run_case(name, upstream_xml, releases, want_exit, want):
             if isinstance(releases, str):
                 handle.write(releases)
             else:
-                import json
-
                 json.dump(releases, handle)
 
         proc = subprocess.run(
