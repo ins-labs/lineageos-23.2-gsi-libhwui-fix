@@ -1,9 +1,21 @@
 name: Build patched image release
 
-# Downloads MisterZtr's LineageOS 23.2 v2026.05.24 vanilla-ext4 arm64 GSI,
-# applies the one-byte libhwui.so fix with patch-libhwui-seal.sh, verifies every
-# hash, compresses, and publishes the result as a release asset.
+# Downloads a MisterZtr LineageOS 23.2 vanilla-ext4 arm64 GSI, applies the
+# one-byte libhwui.so fix with patch-libhwui-seal.sh, verifies every hash,
+# compresses, and publishes the result as a release asset.
 # Free on a public repo: standard GitHub-hosted runners only.
+#
+# Two ways in:
+#   workflow_dispatch  A manual run. The defaults below are the v2026.05.24
+#                      build, and a manual run behaves exactly as it always has.
+#   workflow_call      Called by watch-upstream.yml when upstream publishes a
+#                      newer build. It leaves the expected_* inputs empty, so the
+#                      patch target and the hashes are derived from the image
+#                      itself and printed to the log, and it names the upstream
+#                      build in the release notes.
+#
+# Every input reaches the shell through `env:` and is quoted there, so a value
+# that came from upstream's feed cannot become part of a command.
 
 on:
   workflow_dispatch:
@@ -21,17 +33,64 @@ on:
         required: true
         default: LineageOS 23.2 2026.05.24 (vanilla, ext4, arm64) with the libhwui memfd seal fix
       expected_lib_sha:
-        description: sha256 of libhwui.so as shipped in the source image
-        required: true
+        description: sha256 of libhwui.so as shipped in the source image (leave empty to derive it from the image)
+        required: false
         default: 40524b354fe4c14e42a2580dda763d0a9616d7f18f50f247d2e4404830e4ca58
       expected_patched_lib_sha:
-        description: sha256 of libhwui.so after the one-byte patch
-        required: true
+        description: sha256 of libhwui.so after the one-byte patch (leave empty to derive it from the image)
+        required: false
         default: 14129cc56abdfc300ecfd264a393fdb277a67b26dbffb6818694d913b6b6a544
       expected_image_sha:
-        description: sha256 of the patched system image
-        required: true
+        description: sha256 of the patched system image (leave empty to derive it from the image)
+        required: false
         default: fe7bb7f633528ef93aaad7a7b23278960600422946910770593b00a1006fe7d1
+      upstream_build_id:
+        description: Upstream build id (YYYYMMDD), when this is not the v2026.05.24 build
+        required: false
+        default: ''
+      upstream_md5:
+        description: md5 of the upstream .7z this image is built from, recorded in the release notes
+        required: false
+        default: ''
+  workflow_call:
+    inputs:
+      source_url:
+        description: Source .7z image URL
+        required: true
+        type: string
+      tag:
+        description: Release tag to publish
+        required: true
+        type: string
+      title:
+        description: Release title
+        required: true
+        type: string
+      expected_lib_sha:
+        description: sha256 of libhwui.so as shipped in the source image; empty derives it from the image
+        required: false
+        type: string
+        default: ''
+      expected_patched_lib_sha:
+        description: sha256 of libhwui.so after the one-byte patch; empty derives it from the image
+        required: false
+        type: string
+        default: ''
+      expected_image_sha:
+        description: sha256 of the patched system image; empty derives it from the image
+        required: false
+        type: string
+        default: ''
+      upstream_build_id:
+        description: Upstream build id (YYYYMMDD), when this is not the v2026.05.24 build
+        required: false
+        type: string
+        default: ''
+      upstream_md5:
+        description: md5 of the upstream .7z this image is built from, recorded in the release notes
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -39,10 +98,37 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      ASSET: LineageOS-23.2-20260524-VANILLA-EXT4-GSI-libhwui-fix.img.xz
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve run parameters
+        env:
+          UPSTREAM_BUILD_ID: ${{ inputs.upstream_build_id }}
+          EXPECTED_LIB_SHA: ${{ inputs.expected_lib_sha }}
+          EXPECTED_IMAGE_SHA: ${{ inputs.expected_image_sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "$UPSTREAM_BUILD_ID" ]; then
+            case "$UPSTREAM_BUILD_ID" in
+              [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+              *)
+                echo "upstream_build_id is not an eight-digit date: $UPSTREAM_BUILD_ID" >&2
+                exit 1
+                ;;
+            esac
+            echo "ASSET=LineageOS-23.2-$UPSTREAM_BUILD_ID-VANILLA-EXT4-GSI-libhwui-fix.img.xz" >> "$GITHUB_ENV"
+            echo "NOTES_FILE=DERIVED" >> "$GITHUB_ENV"
+          else
+            echo "ASSET=LineageOS-23.2-20260524-VANILLA-EXT4-GSI-libhwui-fix.img.xz" >> "$GITHUB_ENV"
+            echo "NOTES_FILE=RELEASE_NOTES.md" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$EXPECTED_LIB_SHA" ] && [ -n "$EXPECTED_IMAGE_SHA" ]; then
+            echo "DERIVE=0" >> "$GITHUB_ENV"
+            echo "using the given hashes as the expectation"
+          else
+            echo "DERIVE=1" >> "$GITHUB_ENV"
+            echo "::notice::no expected hashes given: the patch target and the hashes will be derived from this image"
+          fi
 
       - name: Check tooling
         run: |
@@ -57,35 +143,105 @@ jobs:
           df -h .
 
       - name: Download source image
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
         run: |
           set -euo pipefail
-          curl -fL --retry 5 --retry-delay 5 -o source.7z "${{ inputs.source_url }}"
+          case "$SOURCE_URL" in
+            https://sourceforge.net/projects/misterztr-gsi/files/*) ;;
+            *)
+              echo "refusing to download: source_url is not a MisterZtr SourceForge URL: $SOURCE_URL" >&2
+              exit 1
+              ;;
+          esac
+          curl -fL --retry 5 --retry-delay 5 -o source.7z "$SOURCE_URL"
           ls -l source.7z
+
+      - name: Verify the source archive against the upstream md5
+        env:
+          UPSTREAM_MD5: ${{ inputs.upstream_md5 }}
+        run: |
+          set -euo pipefail
+          got=$(md5sum source.7z | cut -d' ' -f1)
+          echo "source archive md5: $got"
+          if [ -z "$UPSTREAM_MD5" ]; then
+            echo "::notice::no upstream md5 given (manual run): the archive md5 above is recorded but not checked"
+            exit 0
+          fi
+          if [ "${#UPSTREAM_MD5}" -ne 32 ]; then
+            echo "upstream_md5 is not a 32-character digest: $UPSTREAM_MD5" >&2
+            exit 1
+          fi
+          case "$UPSTREAM_MD5" in
+            *[!0-9a-f]*)
+              echo "upstream_md5 is not a lowercase hex digest: $UPSTREAM_MD5" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$got" != "$UPSTREAM_MD5" ]; then
+            echo "source archive md5 mismatch: downloaded $got, upstream says $UPSTREAM_MD5" >&2
+            exit 1
+          fi
+          echo "source archive md5 matches upstream"
 
       - name: Extract system image
         run: |
           set -euo pipefail
-          7z x -y source.7z
+          # the archive is third-party input: extract it outside the checkout, so
+          # an entry named like one of our scripts cannot overwrite what runs next
+          script_before=$(sha256sum patch-libhwui-seal.sh | cut -d' ' -f1)
+          locator_before=$(sha256sum scripts/libhwui-seal-target.py | cut -d' ' -f1)
+          dest="$RUNNER_TEMP/extract"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          7z x -y -o"$dest" source.7z
           rm -f source.7z
-          img=$(ls -1 *.img | head -1)
-          test -n "$img"
+          script_after=$(sha256sum patch-libhwui-seal.sh | cut -d' ' -f1)
+          locator_after=$(sha256sum scripts/libhwui-seal-target.py | cut -d' ' -f1)
+          if [ "$script_before" != "$script_after" ] || [ "$locator_before" != "$locator_after" ]; then
+            echo "an archive entry overwrote a script in the checkout: refusing to continue" >&2
+            exit 1
+          fi
+          echo "patch script and locator unchanged by the extraction"
+          count=$( (ls -1 "$dest"/*.img 2>/dev/null || true) | wc -l )
+          if [ "$count" != "1" ]; then
+            echo "expected exactly one .img in the archive, found $count" >&2
+            ls -l "$dest"
+            exit 1
+          fi
+          img=$(ls -1 "$dest"/*.img)
           echo "IMG=$img" >> "$GITHUB_ENV"
           ls -l "$img"
 
       - name: Verify source library and apply the one-byte patch
+        env:
+          EXPECTED_PATCHED_LIB_SHA: ${{ inputs.expected_patched_lib_sha }}
         run: |
           set -euo pipefail
           chmod +x patch-libhwui-seal.sh
-          bash ./patch-libhwui-seal.sh "$IMG" | tee patch.log
-          grep -q "${{ inputs.expected_patched_lib_sha }}" patch.log
+          if [ "$DERIVE" = "1" ]; then
+            bash ./patch-libhwui-seal.sh --derive "$IMG" | tee patch.log
+            grep -q '^derived: DERIVED_TARGET=' patch.log
+            sed -n 's/^derived: //p' patch.log >> "$GITHUB_ENV"
+          else
+            bash ./patch-libhwui-seal.sh "$IMG" | tee patch.log
+            grep -qF "$EXPECTED_PATCHED_LIB_SHA" patch.log
+          fi
 
       - name: Verify patched image hash
+        env:
+          EXPECTED_IMAGE_SHA: ${{ inputs.expected_image_sha }}
         run: |
           set -euo pipefail
           got=$(sha256sum "$IMG" | cut -d' ' -f1)
           echo "patched image sha256: $got"
-          echo "expected image sha256: ${{ inputs.expected_image_sha }}"
-          test "$got" = "${{ inputs.expected_image_sha }}"
+          echo "DERIVED_IMAGE_SHA=$got" >> "$GITHUB_ENV"
+          if [ "$DERIVE" = "1" ]; then
+            echo "::notice::no expected image hash was given: $got is this build's own hash, recorded in the release notes, not compared with an independent value"
+          else
+            echo "expected image sha256: $EXPECTED_IMAGE_SHA"
+            test "$got" = "$EXPECTED_IMAGE_SHA"
+          fi
 
       - name: Compress and check size
         run: |
@@ -97,6 +253,8 @@ jobs:
           echo "asset name: $ASSET"
           echo "asset size: $size bytes"
           echo "asset sha256: $sha"
+          echo "ASSET_SIZE=$size" >> "$GITHUB_ENV"
+          echo "ASSET_SHA=$sha" >> "$GITHUB_ENV"
           limit=2147483648
           if [ "$size" -lt "$limit" ]; then
             echo "ASSET_FILES=$ASSET" >> "$GITHUB_ENV"
@@ -108,14 +266,49 @@ jobs:
             echo "ASSET_FILES=$parts" >> "$GITHUB_ENV"
           fi
 
+      - name: Compose release notes for a build upstream published
+        if: env.NOTES_FILE == 'DERIVED'
+        env:
+          UPSTREAM_BUILD_ID: ${{ inputs.upstream_build_id }}
+          UPSTREAM_MD5: ${{ inputs.upstream_md5 }}
+          SOURCE_URL: ${{ inputs.source_url }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          Unofficial patched build of MisterZtr's LineageOS 23.2 GSI, upstream build **$UPSTREAM_BUILD_ID**, vanilla, ext4, arm64 (system image only). Not LineageOS, not MisterZtr's project: his released image with exactly one byte changed.
+
+          Upstream build id: $UPSTREAM_BUILD_ID
+          Upstream md5: $UPSTREAM_MD5
+          Upstream file: $SOURCE_URL
+
+          **The fix.** Android 16 QPR's hwui creates its own memfd and seals it with \`F_SEAL_FUTURE_WRITE\` when parceling an immutable bitmap. Kernels before 6.7 refuse that seal (kernel bugzilla 217238), and hwui now makes the memfd itself, so the old libcutils probe never runs. On a 4.9 kernel that crashes Settings, for example when setting a user profile photo.
+
+          In \`/system/lib64/libhwui.so\`, the imm16 low byte at file offset \`${DERIVED_TARGET}\` changes \`0x02\` to \`0x00\`, turning \`mov w8, #0x16\` into \`mov w8, #6\`. The seal becomes \`F_SEAL_GROW | F_SEAL_SHRINK\` and no \`F_SEAL_FUTURE_WRITE\`. The target was located in this build by its instruction sequence (\`mov w8, #0x16\` then \`mov w9, #0x6\` then \`csel w2, w9, w8, ne\`), which occurred exactly once in the library; the script refuses a library where it does not. The patched library differs from the original in exactly one byte, and the instruction at the target was read back from the image afterwards.
+
+          **Hashes**, taken from this build rather than carried over from an older one
+
+          | object | sha256 |
+          | --- | --- |
+          | \`libhwui.so\`, as shipped | \`${DERIVED_LIB_SHA_BEFORE}\` |
+          | \`libhwui.so\`, patched | \`${DERIVED_LIB_SHA_AFTER}\` |
+          | system image, patched | \`${DERIVED_IMAGE_SHA}\` |
+
+          **Asset.** \`${ASSET}\`, ${ASSET_SIZE} bytes, sha256 \`${ASSET_SHA}\`, xz-compressed because GitHub caps a release asset at 2 GiB and the raw image is larger. \`xz -d\`, check the image hash above, flash \`system.img\` the same way as the upstream build.
+
+          Built automatically when upstream published this build. Nothing outside that one byte was touched by this build. Tested on one device with a 4.9 kernel for the v2026.05.24 build; this build has not been flashed.
+          EOF
+          echo "NOTES_FILE=release-notes.md" >> "$GITHUB_ENV"
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
         run: |
           set -euo pipefail
-          gh release create "${{ inputs.tag }}" \
-            --title "${{ inputs.title }}" \
-            --notes-file RELEASE_NOTES.md \
+          gh release create "$TAG" \
+            --title "$TITLE" \
+            --notes-file "$NOTES_FILE" \
             --target "$GITHUB_SHA" \
             $ASSET_FILES
-          gh release view "${{ inputs.tag }}" --json assets --jq '.assets[] | "\(.name) \(.size) bytes"'
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.name) \(.size) bytes"'
