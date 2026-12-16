@@ -47,7 +47,9 @@ LIB_PATH=/system/lib64/libhwui.so
 ORIG_SHA=40524b354fe4c14e42a2580dda763d0a9616d7f18f50f247d2e4404830e4ca58
 PATCHED_SHA=14129cc56abdfc300ecfd264a393fdb277a67b26dbffb6818694d913b6b6a544
 TARGET=$((0x5ba21d))
-BLOCK_SIZE=4096
+# The ext4 block size is read from the image itself below; this is only the
+# fallback for an image whose superblock will not report one.
+BLOCK_SIZE_DEFAULT=4096
 # `mov w8, #0x16` appears 46 times in the v2026.05.24 library. The band is wide
 # on purpose: it only has to catch a library that is a different animal.
 BARE_MIN=20
@@ -93,6 +95,28 @@ else
     exit 1
   fi
 fi
+
+# bmap speaks in filesystem blocks, so the physical offset depends on the
+# image's own block size. Reading it from the superblock instead of assuming
+# 4096 is what lets this patch a build formatted with 1024 or 16384.
+BLOCK_SIZE=$(debugfs -R "stats" "$IMG" 2>/dev/null \
+  | sed -n 's/^Block size:[[:space:]]*\([0-9][0-9]*\).*$/\1/p' | head -n 1)
+case "${BLOCK_SIZE:-}" in
+  ''|*[!0-9]*)
+    BLOCK_SIZE=$BLOCK_SIZE_DEFAULT
+    echo "warning: could not read the ext4 block size from $IMG; assuming $BLOCK_SIZE" >&2
+    ;;
+  *)
+    if [ "$BLOCK_SIZE" -lt 1024 ] || [ "$BLOCK_SIZE" -gt 65536 ] \
+      || [ $((BLOCK_SIZE & (BLOCK_SIZE - 1))) -ne 0 ]; then
+      echo "warning: $IMG reports an implausible ext4 block size ($BLOCK_SIZE);" >&2
+      echo "warning: assuming $BLOCK_SIZE_DEFAULT" >&2
+      BLOCK_SIZE=$BLOCK_SIZE_DEFAULT
+    else
+      echo "image ext4 block size: $BLOCK_SIZE (read from the superblock)"
+    fi
+    ;;
+esac
 
 fsblock=$((TARGET / BLOCK_SIZE))
 inblock=$((TARGET % BLOCK_SIZE))

@@ -3,9 +3,10 @@
 
     python3 scripts/test-watch-upstream.py
 
-Each case writes a small upstream RSS and a small release list into a temporary
-directory, runs the watcher, and checks the output lines and the exit status.
-No network, no GitHub, no build.
+Each case writes a small upstream RSS, a small release list and (when it matters)
+a tag list into a temporary directory, runs the watcher, and checks the output
+lines and the exit status. Every case pins --now, so the suite does not change
+its mind as the clock moves. No network, no GitHub, no build.
 """
 
 import json
@@ -16,6 +17,9 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WATCHER = os.path.join(HERE, "watch-upstream.py")
+
+# every case runs as if it were this day, so dates in the fixtures stay plausible
+DEFAULT_NOW = "2026-06-01"
 
 RSS_HEAD = """<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:media="http://video.search.yahoo.com/mrss/" xmlns:files="https://sourceforge.net/api/files.rdf#">
@@ -59,11 +63,17 @@ def notes(md5=None):
     return "Upstream build id: 20260524\nUpstream md5: %s\n" % md5
 
 
+def tags(*names):
+    return "".join(
+        "%040x\trefs/tags/%s\n" % (index + 1, name) for index, name in enumerate(names)
+    )
+
+
 CASES = []
 
 
-def case(name, upstream_xml, releases, want_exit, want=None, want_stderr=None):
-    CASES.append((name, upstream_xml, releases, want_exit, want or {}, want_stderr))
+def case(name, upstream_xml, releases, want_exit, want=None, want_stderr=None, tag_list=None, now=None):
+    CASES.append((name, upstream_xml, releases, want_exit, want or {}, want_stderr, tag_list, now))
 
 
 DEFAULT_ITEMS = [
@@ -138,6 +148,33 @@ case(
     [release("v2026.05.24-lineage23.2-libhwui1", notes(md5="a" * 32), draft=True)],
     0,
     {"newer": "true"},
+)
+
+case(
+    "a draft release still holds its tag, so the next build goes past it",
+    rss(*DEFAULT_ITEMS),
+    [release("v2026.05.24-lineage23.2-libhwui1", notes(md5="a" * 32), draft=True)],
+    0,
+    {"newer": "true", "tag": "v2026.05.24-lineage23.2-libhwui2"},
+    want_stderr="already taken",
+)
+
+case(
+    "a tag with no release behind it holds the name too",
+    rss(*DEFAULT_ITEMS),
+    [release("v2026.05.24-lineage23.2-libhwui1", notes(md5="f" * 32))],
+    0,
+    {"newer": "true", "tag": "v2026.05.24-lineage23.2-libhwui3"},
+    tag_list=tags("v2026.05.24-lineage23.2-libhwui1", "v2026.05.24-lineage23.2-libhwui2"),
+)
+
+case(
+    "a tag for another date does not move this date's counter",
+    rss(*DEFAULT_ITEMS, item("20260612", "VANILLA", "EXT4", md5="e" * 32)),
+    [release("v2026.05.24-lineage23.2-libhwui1", notes())],
+    0,
+    {"newer": "true", "tag": "v2026.06.12-lineage23.2-libhwui1"},
+    tag_list=tags("v2026.04.18-lineage23.2-libhwui1"),
 )
 
 case(
@@ -218,6 +255,49 @@ case(
     {},
 )
 
+case(
+    "a build id that is not a calendar date: fail loudly",
+    rss(*DEFAULT_ITEMS, item("20261399", "VANILLA", "EXT4", md5="e" * 32)),
+    [release("v2026.05.24-lineage23.2-libhwui1", notes(md5="a" * 32))],
+    2,
+    {},
+    want_stderr="not a real calendar date",
+)
+
+case(
+    "a build dated far in the future: fail loudly rather than take it as the baseline",
+    rss(*DEFAULT_ITEMS, item("99991231", "VANILLA", "EXT4", md5="e" * 32)),
+    [release("v2026.05.24-lineage23.2-libhwui1", notes(md5="a" * 32))],
+    2,
+    {},
+    want_stderr="more than 30 days after",
+)
+
+case(
+    "a build dated a few days ahead: still accepted",
+    rss(*DEFAULT_ITEMS, item("20260605", "VANILLA", "EXT4", md5="e" * 32)),
+    [release("v2026.05.24-lineage23.2-libhwui1", notes(md5="a" * 32))],
+    0,
+    {"newer": "true", "tag": "v2026.06.05-lineage23.2-libhwui1"},
+)
+
+case(
+    "two feed items for one build id that disagree on md5: fail loudly",
+    rss(*DEFAULT_ITEMS, item("20260524", "VANILLA", "EXT4", md5="9" * 32)),
+    [release("v2026.05.24-lineage23.2-libhwui1", notes(md5="a" * 32))],
+    2,
+    {},
+    want_stderr="disagree on md5",
+)
+
+case(
+    "two feed items for one build id with the same md5: fine",
+    rss(*DEFAULT_ITEMS, item("20260524", "VANILLA", "EXT4", md5="a" * 32)),
+    [release("v2026.05.24-lineage23.2-libhwui1", notes(md5="a" * 32))],
+    0,
+    {"newer": "false"},
+)
+
 
 XXE_FEED = """<?xml version="1.0"?>
 <!DOCTYPE rss [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
@@ -270,7 +350,7 @@ case(
 )
 
 
-def run_case(name, upstream_xml, releases, want_exit, want, want_stderr):
+def run_case(name, upstream_xml, releases, want_exit, want, want_stderr, tag_list, now):
     with tempfile.TemporaryDirectory() as tmp:
         rss_path = os.path.join(tmp, "upstream.xml")
         rel_path = os.path.join(tmp, "releases.json")
@@ -282,11 +362,15 @@ def run_case(name, upstream_xml, releases, want_exit, want, want_stderr):
             else:
                 json.dump(releases, handle)
 
-        proc = subprocess.run(
-            [sys.executable, WATCHER, rss_path, rel_path],
-            capture_output=True,
-            text=True,
-        )
+        command = [sys.executable, WATCHER, rss_path, rel_path]
+        if tag_list is not None:
+            tag_path = os.path.join(tmp, "tags.txt")
+            with open(tag_path, "w", encoding="utf-8") as handle:
+                handle.write(tag_list)
+            command.append(tag_path)
+        command += ["--now", now or DEFAULT_NOW]
+
+        proc = subprocess.run(command, capture_output=True, text=True)
 
     problems = []
     if proc.returncode != want_exit:

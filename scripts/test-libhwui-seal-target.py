@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Tests for libhwui-seal-target.py, on byte blobs built to order.
+"""Tests for libhwui-seal-target.py, on ELF files built to order.
 
     python3 scripts/test-libhwui-seal-target.py
 
 The locator is the riskiest new piece: it decides which byte in a library nobody
-has inspected gets changed. These cases pin the four ways it has to say no, and
-the one way it has to say yes.
+has inspected gets changed. These cases pin every way it has to say no, and the
+ways it has to say yes, on libraries assembled here rather than on the real one,
+so the suite runs anywhere without the 2.7 GB image.
 """
 
 import importlib.util
 import os
+import struct
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -23,66 +25,198 @@ MOV16 = bytes.fromhex("c8028052")
 MOV6 = bytes.fromhex("c9008052")
 CSEL = bytes.fromhex("2211881a")
 FILLER = bytes.fromhex("1f2003d5")  # nop
+ANDS = struct.pack("<I", 0x7200029F)  # tst w20, #1
+BL = struct.pack("<I", 0x940DE25D)  # bl #imm
+
+CODE_OFF = 0x1000
+DATA_OFF = 0x2000
+SPARE_EXEC_OFF = 0x3000
+PT_LOAD = 1
+PF_R = 4
+PF_X = 1
 
 
-def blob(sequences, mov16_count=46):
-    """A library-shaped blob: `sequences` sites, plus `mov16_count` bare instructions."""
-    body = bytearray()
-    for _ in range(mov16_count - len(sequences)):
-        body += MOV16
-        body += FILLER * 4
-    body += FILLER * 64
+def pad(body, size):
+    if len(body) >= size:
+        return body
+    need = size - len(body)
+    return body + FILLER * (need // 4) + b"\x00" * (need % 4)
+
+
+def phdr(p_flags, p_offset, p_filesz):
+    return struct.pack(
+        "<IIQQQQQQ", PT_LOAD, p_flags, p_offset, p_offset, p_offset, p_filesz, p_filesz, 0x1000
+    )
+
+
+def elf(
+    code=b"",
+    data=b"",
+    cls=2,
+    enc=1,
+    machine=183,
+    e_type=3,
+    exec_flags=PF_R | PF_X,
+    phnum=None,
+    spare_exec=False,
+):
+    """A small ELF64: code at CODE_OFF in a PT_LOAD, optional read-only data at DATA_OFF."""
+    headers = bytearray(64)
+    headers[0:4] = b"\x7fELF"
+    headers[4] = cls
+    headers[5] = enc
+    headers[6] = 1
+    struct.pack_into("<H", headers, 16, e_type)
+    struct.pack_into("<H", headers, 18, machine)
+    struct.pack_into("<I", headers, 20, 1)
+    struct.pack_into("<Q", headers, 32, 64)  # e_phoff
+    struct.pack_into("<H", headers, 52, 64)  # e_ehsize
+    struct.pack_into("<H", headers, 54, 56)  # e_phentsize
+    table = phdr(PF_R, 0, CODE_OFF)
+    table += phdr(exec_flags, CODE_OFF, max(len(code), 4))
+    if data:
+        table += phdr(PF_R, DATA_OFF, len(data))
+    if spare_exec:
+        table += phdr(PF_R | PF_X, SPARE_EXEC_OFF, 4)
+    struct.pack_into("<H", headers, 56, len(table) // 56 if phnum is None else phnum)
+
+    # padded with nops rather than zeros, so a fixture library has no sparse
+    # blocks: an image built from it then has no holes, and a block map that
+    # returns a hole would hide a mistake instead of showing one
+    body = bytes(headers) + table
+    body = pad(body, CODE_OFF) + code
+    if data:
+        body = pad(body, DATA_OFF) + data
+    if spare_exec:
+        body = pad(body, SPARE_EXEC_OFF) + FILLER
+    return body
+
+
+def site_block(csel_at=12, seal=0x02, before=ANDS, after=BL, mov6=MOV6):
+    """The known function's run, with the seal byte, csel position and neighbours adjustable."""
+    mov16 = bytes([0xC8, seal, 0x80, 0x52])
+    words = [mov16, mov6]
+    while len(words) * 4 < csel_at:
+        words.append(FILLER)
+    words.append(CSEL)
+    if after is not None:
+        words.append(after)
+    return bytes(before) + b"".join(words)
+
+
+def code_with(blocks, lead=0):
+    """Lay blocks out one after another, each followed by nops. Returns (code, site offsets)."""
+    body = bytearray(b"\x00" * lead)
     sites = []
-    for site in sequences:
-        sites.append(len(body))
-        body += site
+    for block, site_delta in blocks:
+        body += block
+        sites.append(len(body) - len(block) + site_delta)
         body += FILLER * 8
     return bytes(body), sites
 
 
-def good_site():
-    return MOV16 + MOV6 + FILLER + CSEL
+def bare_mov16(count):
+    """Bare `mov w8, #0x16` instructions, spaced out so none of them is a candidate."""
+    return MOV16 + FILLER * 4, 0
 
 
-def bad_byte_site():
-    # the same shape, but the seal value is already 0x00 instead of 0x02
-    return bytes.fromhex("c8008052") + MOV6 + FILLER + CSEL
+def library(sites=1, csel_at=12, seal=0x02, before=ANDS, after=BL, lead=0):
+    blocks = [(site_block(csel_at=csel_at, seal=seal, before=before, after=after), 4) for _ in range(sites)]
+    blocks += [bare_mov16(n) for n in range(46 - sites)]
+    return code_with(blocks, lead=lead)
 
 
 CASES = []
 
 
-def case(name, data, want_offset=None, want_error=None):
-    CASES.append((name, data, want_offset, want_error))
+def case(name, data, want_offset=None, want_error=None, want_note=None):
+    CASES.append((name, data, want_offset, want_error, want_note))
 
 
-data, sites = blob([good_site()])
-case("exactly one site: located", data, want_offset=sites[0] + 1)
+# --- the ways it has to say yes -------------------------------------------------
 
-data, sites = blob([good_site(), good_site()])
-case("two sites: refused", data, want_error="not unique")
+code, sites = library(1)
+case("one site in executable code: located", elf(code), want_offset=CODE_OFF + sites[0] + 1)
 
-data, _ = blob([])
-case("no site: refused", data, want_error="no memfd-seal sequence")
+code, sites = library(1, csel_at=8)
+case("csel 8 bytes after the site: located", elf(code), want_offset=CODE_OFF + sites[0] + 1)
 
-data, _ = blob([bad_byte_site()])
-case("right shape, wrong seal byte: refused", data, want_error="expected 0x02")
+code, sites = library(1, csel_at=16)
+case("csel 16 bytes after the site: located", elf(code), want_offset=CODE_OFF + sites[0] + 1)
 
-data, sites = blob([good_site(), good_site()], mov16_count=60)
-case("two sites with more bare instructions: still refused", data, want_error="not unique")
+# the real library's shape: one true site in code, one byte-identical run in a
+# read-only data segment that must be ignored rather than chosen between
+code, sites = library(1)
+decoy, decoy_sites = code_with([(site_block(), 4)])
+case(
+    "a lookalike in a data segment is ignored, the code site is used",
+    elf(code, data=decoy),
+    want_offset=CODE_OFF + sites[0] + 1,
+    want_note="lookalike",
+)
 
-# a csel far away must not be mistaken for the one in the sequence
-far = MOV16 + MOV6 + FILLER * 12 + CSEL
-data, _ = blob([far])
-case("csel outside the 20-byte window: refused", data, want_error="no memfd-seal sequence")
+# --- the ways it has to say no --------------------------------------------------
 
-# mov16 alone, with the csel but without the mov w9 in between
-partial = MOV16 + FILLER + CSEL
-data, _ = blob([partial])
-case("sequence missing its mov w9: refused", data, want_error="no memfd-seal sequence")
+code, sites = library(2)
+case("two sites in executable code: refused", elf(code), want_error="not unique")
+
+code, sites = library(0)
+case("no site: refused", elf(code), want_error="no memfd-seal sequence")
+
+code, sites = library(1, seal=0x00)
+case("right shape, seal byte already 0x00: refused", elf(code), want_error="expected 0x02")
+
+code, sites = library(1, csel_at=20)
+case("csel 20 bytes after the site: refused", elf(code), want_error="no memfd-seal sequence")
+
+code, sites = library(1, after=None)
+case("no bl after the csel: refused", elf(code), want_error="not a bl")
+
+code, sites = library(1, before=FILLER)
+case("no tst before the site: refused", elf(code), want_error="not the tst/ands")
+
+code, sites = library(1, lead=2)
+case("site at an offset that is not 4-byte aligned: refused", elf(code), want_error="not 4-byte aligned")
+
+code, sites = library(1)
+case(
+    "site in a read-only, non-executable segment: refused",
+    elf(code, exec_flags=PF_R, spare_exec=True),
+    want_error="not inside an executable PT_LOAD segment",
+)
+
+code, sites = library(1)
+decoy, decoy_sites = code_with([(site_block(), 4)])
+case(
+    "only a lookalike, in a data segment: refused",
+    elf(b"\x00" * 64, data=decoy),
+    want_error="not inside an executable PT_LOAD segment",
+)
+
+code, sites = library(1)
+case("no executable PT_LOAD segment at all: refused", elf(code, exec_flags=PF_R), want_error="executable PT_LOAD")
+
+# the container itself is wrong
+code, sites = library(1)
+case("not an ELF file: refused", code, want_error="ELF magic")
+
+code, sites = library(1)
+case("a 32-bit ELF: refused", elf(code, cls=1), want_error="not a 64-bit ELF")
+
+code, sites = library(1)
+case("a big-endian ELF: refused", elf(code, enc=2), want_error="not little-endian")
+
+code, sites = library(1)
+case("an x86-64 ELF: refused", elf(code, machine=62), want_error="not AArch64")
+
+code, sites = library(1)
+case("an ET_EXEC binary: refused", elf(code, e_type=2), want_error="not ET_DYN")
+
+code, sites = library(1)
+case("no program headers: refused", elf(code, phnum=0), want_error="no program headers")
 
 
-def run_case(name, data, want_offset, want_error):
+def run_case(name, data, want_offset, want_error, want_note):
     try:
         target, bare = seal_target.locate(data)
     except ValueError as exc:

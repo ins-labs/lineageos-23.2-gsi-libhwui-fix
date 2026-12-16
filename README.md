@@ -83,20 +83,33 @@ For a newer MisterZtr release, run it in derive mode instead:
 ./patch-libhwui-seal.sh --derive system.img
 ```
 
-It finds the target in the image's own library rather than trusting the constants. The
-search is for the instruction sequence the compiler emits in that function:
+It finds the target in the image's own library rather than trusting the constants, and it
+reads the library as code rather than as bytes. A site counts only when the file is a
+little-endian 64-bit AArch64 shared object, the `mov w8, #0x16` is 4-byte aligned, the
+site sits inside an executable `PT_LOAD` segment, the `csel` is at an aligned offset 8, 12
+or 16 bytes after it, and the instructions either side are the `tst` that sets the
+condition and the `bl` the seal value is passed to:
 
 ```
+tst  w20, #1         9f 02 00 72
 mov  w8, #0x16        c8 02 80 52
 mov  w9, #0x6         c9 00 80 52
-csel w2, w9, w8, ne   22 11 88 1a   (within the next 20 bytes)
+mov  w1, #0x400      21 81 80 52
+csel w2, w9, w8, ne   22 11 88 1a
+bl   ...              5d e2 0d 94
 ```
 
 `mov w8, #0x16` on its own is not unique: it appears 46 times in the v2026.05.24 library.
-The whole sequence appears exactly once, so there is nothing to choose between. Zero
-matches or more than one is a hard failure, and the patched library must differ from the
-original in exactly one byte. The before and after hashes are taken from that image and
-printed to the log, because a new build has no hashes yet to compare against.
+That whole run appears exactly once, so there is nothing to choose between, and a byte
+pattern that happens to match somewhere else, in a data section or at an odd offset, is
+rejected before it can be mistaken for the site. Zero matches or more than one is a hard
+failure, and the patched library must differ from the original in exactly one byte. The
+before and after hashes are taken from that image and printed to the log, because a new
+build has no hashes yet to compare against.
+
+The ext4 block size is read from the image's superblock (`debugfs -R stats`), not assumed
+to be 4096, so an image formatted with 1024- or 16384-byte blocks is patched at the right
+physical offset instead of failing the readback.
 
 ## Automatic rebuilds
 
@@ -118,7 +131,21 @@ next run finds nothing to do.
 
 `N` is a counter, not a build number: a normal new upstream date publishes as `libhwui1`,
 and if upstream republishes the same date with a different file, that publishes as
-`libhwui2` instead of colliding with the release it supersedes.
+`libhwui2` instead of colliding with the release it supersedes. The counter is taken over
+every name already used for that date, including a draft release and a tag with no
+release behind it, and the build refuses to start if the planned name turns out to be
+taken anyway.
+
+The build also reads the archive's entry list before extracting anything: exactly one
+regular `.img` at a relative path, no symlinks, no hard links, no directories, no
+absolute paths, no `..`. It extracts outside the checkout, and the checkout it runs from
+does not keep the write token in `.git/config`.
+
+GitHub disables a scheduled workflow in a public repository after 60 days without
+repository activity, and a disabled watcher opens no failure issue because it never runs.
+`keepalive.yml` commits one line a month, well inside that window, to keep the daily run
+armed. If the schedules are ever disabled anyway (the Actions tab says so on the
+workflow), re-enable them there; nothing else needs doing.
 
 A run that cannot read upstream, or whose build fails, opens (or reopens, or comments on)
 an issue titled `Upstream watcher failed`, with the run link. A red mark in Actions that

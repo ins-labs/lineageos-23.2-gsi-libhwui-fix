@@ -2,8 +2,10 @@ name: Tests
 
 # The watcher's decision is the one thing here that can go wrong quietly: too
 # eager and it rebuilds the same upstream build every day, too shy and it never
-# fires. scripts/test-watch-upstream.py pins both directions. Free on a public
-# repo: standard GitHub-hosted runners only.
+# fires. scripts/test-watch-upstream.py pins both directions. The locator and
+# the archive checks are pinned the same way, and the patch script is run for
+# real on small ext4 images with 4096-, 1024- and 16384-byte blocks. Free on a
+# public repo: standard GitHub-hosted runners only.
 
 on:
   push:
@@ -26,6 +28,12 @@ jobs:
 
       - name: Patch target locator
         run: python3 scripts/test-libhwui-seal-target.py
+
+      - name: Archive entry checks
+        run: python3 scripts/test-check-archive-listing.py
+
+      - name: Patch script on small ext4 images
+        run: bash scripts/test-patch-script.sh
 
       - name: Scripts parse
         run: |
