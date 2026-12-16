@@ -1,0 +1,3 @@
+# Python leaves these behind whenever a test or a compile step runs
+__pycache__/
+*.pyc
