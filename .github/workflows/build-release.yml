@@ -157,18 +157,59 @@ jobs:
           curl -fL --retry 5 --retry-delay 5 -o source.7z "$SOURCE_URL"
           ls -l source.7z
 
+      - name: Verify the source archive against the upstream md5
+        env:
+          UPSTREAM_MD5: ${{ inputs.upstream_md5 }}
+        run: |
+          set -euo pipefail
+          got=$(md5sum source.7z | cut -d' ' -f1)
+          echo "source archive md5: $got"
+          if [ -z "$UPSTREAM_MD5" ]; then
+            echo "::notice::no upstream md5 given (manual run): the archive md5 above is recorded but not checked"
+            exit 0
+          fi
+          if [ "${#UPSTREAM_MD5}" -ne 32 ]; then
+            echo "upstream_md5 is not a 32-character digest: $UPSTREAM_MD5" >&2
+            exit 1
+          fi
+          case "$UPSTREAM_MD5" in
+            *[!0-9a-f]*)
+              echo "upstream_md5 is not a lowercase hex digest: $UPSTREAM_MD5" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$got" != "$UPSTREAM_MD5" ]; then
+            echo "source archive md5 mismatch: downloaded $got, upstream says $UPSTREAM_MD5" >&2
+            exit 1
+          fi
+          echo "source archive md5 matches upstream"
+
       - name: Extract system image
         run: |
           set -euo pipefail
-          7z x -y source.7z
+          # the archive is third-party input: extract it outside the checkout, so
+          # an entry named like one of our scripts cannot overwrite what runs next
+          script_before=$(sha256sum patch-libhwui-seal.sh | cut -d' ' -f1)
+          locator_before=$(sha256sum scripts/libhwui-seal-target.py | cut -d' ' -f1)
+          dest="$RUNNER_TEMP/extract"
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          7z x -y -o"$dest" source.7z
           rm -f source.7z
-          count=$( (ls -1 *.img 2>/dev/null || true) | wc -l )
-          if [ "$count" != "1" ]; then
-            echo "expected exactly one .img in the archive, found $count" >&2
-            ls -l
+          script_after=$(sha256sum patch-libhwui-seal.sh | cut -d' ' -f1)
+          locator_after=$(sha256sum scripts/libhwui-seal-target.py | cut -d' ' -f1)
+          if [ "$script_before" != "$script_after" ] || [ "$locator_before" != "$locator_after" ]; then
+            echo "an archive entry overwrote a script in the checkout: refusing to continue" >&2
             exit 1
           fi
-          img=$(ls -1 *.img)
+          echo "patch script and locator unchanged by the extraction"
+          count=$( (ls -1 "$dest"/*.img 2>/dev/null || true) | wc -l )
+          if [ "$count" != "1" ]; then
+            echo "expected exactly one .img in the archive, found $count" >&2
+            ls -l "$dest"
+            exit 1
+          fi
+          img=$(ls -1 "$dest"/*.img)
           echo "IMG=$img" >> "$GITHUB_ENV"
           ls -l "$img"
 

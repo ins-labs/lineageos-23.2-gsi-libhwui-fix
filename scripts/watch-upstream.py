@@ -222,8 +222,12 @@ def main(argv):
             % (build_id, newest["date"], newest["tag"])
         )
 
-    if upstream["md5"] is None:
-        note("warning: the upstream list gave no md5 for %s" % upstream["name"])
+    if newer and upstream["md5"] is None:
+        die(
+            "the upstream list gave no md5 for %s, and a release built without one "
+            "would record no baseline: a later same-date republish could never be "
+            "detected, so this build is refused" % upstream["name"]
+        )
 
     date = build_id
     outputs = {

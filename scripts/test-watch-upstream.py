@@ -35,13 +35,14 @@ def item(build_id, variant, fs, md5="0" * 32, size="1167859370", link=None):
             "https://sourceforge.net/projects/misterztr-gsi/files/LineageOS/"
             "Android%2016/" + name + "/download"
         )
+    digest = "" if md5 is None else '<media:hash algo="md5">%s</media:hash>' % md5
     return """    <item>
       <title><![CDATA[/LineageOS/Android 16/%s]]></title>
       <link>%s</link>
       <description><![CDATA[/LineageOS/Android 16/%s]]></description>
-      <media:content url="%s" filesize="%s"><media:hash algo="md5">%s</media:hash></media:content>
+      <media:content url="%s" filesize="%s">%s</media:content>
     </item>
-""" % (name, link, name, link, size, md5)
+""" % (name, link, name, link, size, digest)
 
 
 def rss(*items):
@@ -61,8 +62,8 @@ def notes(md5=None):
 CASES = []
 
 
-def case(name, upstream_xml, releases, want_exit, want=None):
-    CASES.append((name, upstream_xml, releases, want_exit, want or {}))
+def case(name, upstream_xml, releases, want_exit, want=None, want_stderr=None):
+    CASES.append((name, upstream_xml, releases, want_exit, want or {}, want_stderr))
 
 
 DEFAULT_ITEMS = [
@@ -218,7 +219,58 @@ case(
 )
 
 
-def run_case(name, upstream_xml, releases, want_exit, want):
+XXE_FEED = """<?xml version="1.0"?>
+<!DOCTYPE rss [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+<rss version="2.0" xmlns:media="http://video.search.yahoo.com/mrss/"><channel><title>&xxe;</title>
+<item><title><![CDATA[/LineageOS/Android 16/LineageOS-23.2-20260524-VANILLA-EXT4-GSI.7z]]></title>
+<link>https://sourceforge.net/projects/misterztr-gsi/files/LineageOS/Android%2016/LineageOS-23.2-20260524-VANILLA-EXT4-GSI.7z/download</link>
+<media:content filesize="1"><media:hash algo="md5">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</media:hash></media:content>
+</item></channel></rss>"""
+
+
+def entity_bomb_feed(levels=10):
+    """A nested entity bomb: ten levels of ten references is 10^9 characters."""
+    declarations = ' <!ENTITY a0 "aaaaaaaaaa">\n'
+    for level in range(1, levels):
+        declarations += ' <!ENTITY a%d "%s">\n' % (
+            level,
+            "".join("&a%d;" % (level - 1) for _ in range(10)),
+        )
+    return (
+        '<?xml version="1.0"?>\n<!DOCTYPE rss [\n%s]>\n'
+        '<rss version="2.0" xmlns:media="http://video.search.yahoo.com/mrss/">'
+        "<channel><title>&a%d;</title></channel></rss>" % (declarations, levels - 1)
+    )
+
+
+case(
+    "a feed with an external entity: fail closed, read nothing",
+    XXE_FEED,
+    [release("v2026.05.24-lineage23.2-libhwui1", notes())],
+    2,
+    {},
+    want_stderr="entity",
+)
+
+case(
+    "a feed with a nested entity bomb: fail closed, expand nothing",
+    entity_bomb_feed(),
+    [release("v2026.05.24-lineage23.2-libhwui1", notes())],
+    2,
+    {},
+    want_stderr="amplification",
+)
+
+case(
+    "a build is needed but the feed gave no md5: refuse to build",
+    rss(item("20260612", "VANILLA", "EXT4", md5=None)),
+    [release("v2026.05.24-lineage23.2-libhwui1", notes(md5="a" * 32))],
+    2,
+    {},
+)
+
+
+def run_case(name, upstream_xml, releases, want_exit, want, want_stderr):
     with tempfile.TemporaryDirectory() as tmp:
         rss_path = os.path.join(tmp, "upstream.xml")
         rel_path = os.path.join(tmp, "releases.json")
@@ -249,6 +301,8 @@ def run_case(name, upstream_xml, releases, want_exit, want):
             problems.append("%s=%r, wanted %r" % (key, got.get(key), value))
     if want_exit == 2 and "error:" not in proc.stderr:
         problems.append("exited 2 without an error message on stderr")
+    if want_stderr is not None and want_stderr not in proc.stderr:
+        problems.append("stderr did not mention %r" % want_stderr)
 
     if problems:
         print("FAIL  %s" % name)

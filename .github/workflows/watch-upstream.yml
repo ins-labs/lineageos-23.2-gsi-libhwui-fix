@@ -69,11 +69,11 @@ jobs:
             "https://api.github.com/repos/$GITHUB_REPOSITORY/releases?per_page=100"
 
       - name: Decide whether to build
+        id: decide
         run: |
           set -euo pipefail
           python3 scripts/watch-upstream.py \
             "$RUNNER_TEMP/upstream.xml" "$RUNNER_TEMP/releases.json" >> "$GITHUB_OUTPUT"
-        id: decide
 
       - name: Write the run summary
         if: always()
