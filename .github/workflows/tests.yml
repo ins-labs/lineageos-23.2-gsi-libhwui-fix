@@ -39,7 +39,7 @@ jobs:
             sudo apt-get install -y -qq p7zip-full
           fi
           command -v 7z
-          7z | head -2
+          7z | sed -n '1,2p'
 
       - name: Archive entry checks
         run: python3 scripts/test-check-archive-listing.py
