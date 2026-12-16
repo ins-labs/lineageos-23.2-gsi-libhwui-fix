@@ -20,8 +20,15 @@ that was approved.
 So the listing is read as a rigid format, and nothing about it is repaired:
 
   * it comes from `-slt -ba`, so there is no header and no archive block;
-  * every line has to be `Key = value`, and no field may appear twice in one
-    member, because a repeated field is a name that broke out of its line;
+  * it is split on newlines only, and read with newline translation off, so a
+    name carrying a carriage return stays one line instead of becoming two;
+  * every line has to be `Key = value`, the field name has to be one 7-Zip
+    prints for a member, and no field may appear twice in one member, because a
+    repeated field is a name that broke out of its line;
+  * the block has to start with Path and then Size, which is the order 7-Zip
+    prints and the one place a name cannot insert anything: a name is printed
+    on the Path line, so anything that appears between Path and Size came out
+    of the name and the name was therefore not fully seen;
   * the listing must hold exactly one member block, checked before the name is
     looked at, because a forged listing hides the character that would
     otherwise give it away;
@@ -42,6 +49,33 @@ import sys
 # characters, no leading dot, no ".." by construction
 MEMBER_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.img$")
 FIELD_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9 ]*$")
+# the fields 7-Zip prints for a member, in the order it prints them. A member's
+# name is printed into the middle of the listing, so anything that appears
+# between Path and Size came out of the name, not out of the archive.
+FIELDS = {
+    "Path",
+    "Size",
+    "Packed Size",
+    "Modified",
+    "Created",
+    "Accessed",
+    "Attributes",
+    "CRC",
+    "Encrypted",
+    "Comment",
+    "Method",
+    "Block",
+    "Host OS",
+    "Version",
+    "Volume Index",
+    "Offset",
+    "Folder",
+    "Files",
+    "Symbolic Link",
+    "Hard Link",
+    "Alternate Stream",
+    "Anti",
+}
 UNIX_MODE = re.compile(r"^[-dlpscb][rwxsStT-]{9}$")
 LINK_KEYS = ("Symbolic Link", "Hard Link", "Link")
 REQUIRED = ("Path", "Attributes", "Size")
@@ -52,7 +86,10 @@ def parse(stream):
     blocks = []
     current = {}
     problems = []
-    for number, line in enumerate(stream.splitlines(), 1):
+    # split on "\n" only: str.splitlines() also splits on a bare carriage
+    # return, which a member name can carry, and a name that splits into two
+    # lines here would be read as two fields instead of one name
+    for number, line in enumerate(stream.split("\n"), 1):
         if not line.strip():
             if current:
                 blocks.append(current)
@@ -69,6 +106,12 @@ def parse(stream):
             problems.append(
                 "line %d of the listing has a field name that is not a plain name: %r"
                 % (number, key[:80])
+            )
+            continue
+        if key not in FIELDS:
+            problems.append(
+                "line %d of the listing has a field 7-Zip does not print for a "
+                "member: %r" % (number, key[:80])
             )
             continue
         if key in current:
@@ -102,6 +145,17 @@ def judge(stream):
     missing = [key for key in REQUIRED if key not in member]
     if missing:
         return None, None, ["the member block is missing %s" % ", ".join(missing)]
+
+    # 7-Zip prints Path first and Size second. A name cannot insert anything
+    # after Size, so a field sitting between them came out of the name: this is
+    # what a name carrying a carriage return, or one that looks like a field,
+    # would do, and it means the name was not fully seen.
+    order = list(member)
+    if order[0] != "Path" or order[1] != "Size":
+        return None, None, [
+            "the member block starts %s, not Path then Size: a name that prints "
+            "fields of its own cannot be read as a name" % ", ".join(order[:4])
+        ]
 
     problems = []
     name = member["Path"]
@@ -146,7 +200,10 @@ def main(argv):
         print("usage: %s <listing.txt>" % argv[0], file=sys.stderr)
         return 2
     try:
-        with open(argv[1], "r", encoding="utf-8", errors="replace") as handle:
+        # newline="" keeps a bare carriage return in the text: universal newline
+        # translation would turn it into a line break, which is exactly what a
+        # member name carrying one relies on
+        with open(argv[1], "r", encoding="utf-8", errors="replace", newline="") as handle:
             listing = handle.read()
     except OSError as exc:
         print("cannot read %s: %s" % (argv[1], exc), file=sys.stderr)

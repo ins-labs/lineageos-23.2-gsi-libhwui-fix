@@ -114,6 +114,30 @@ case(
 )
 
 case(
+    "a name carrying a carriage return: refused, the name is not split",
+    "Path = safe.img\rFoo = bar\nSize = 4\nAttributes = A_ -rw-r--r--\n",
+    want_error="not a bare .img filename",
+)
+
+case(
+    "a name carrying a carriage return and a newline: refused",
+    "Path = safe.img\r\nFoo = bar\nSize = 4\nAttributes = A_ -rw-r--r--\n",
+    want_error="field 7-Zip does not print",
+)
+
+case(
+    "a field 7-Zip does not print for a member: refused",
+    "Path = %s\nSize = 4\nVerdict = fine\nAttributes = A_ -rw-r--r--\n" % IMG,
+    want_error="field 7-Zip does not print",
+)
+
+case(
+    "fields out of order, nothing between Path and Size: refused",
+    "Path = %s\nAttributes = A_ -rw-r--r--\nSize = 4\n" % IMG,
+    want_error="not Path then Size",
+)
+
+case(
     "a line that is not Key = value: refused",
     member(IMG) + "this line came from nowhere\n",
     want_error="not 'Key = value'",
@@ -236,6 +260,16 @@ def cli_cases():
             ["ARCHIVE_MEMBER=%s" % IMG, "ARCHIVE_MEMBER_SIZE=2733260800"],
         )
     )
+    # read from a file, not from a string: this is the case where universal
+    # newline translation would quietly turn the carriage return into a line
+    # break and approve a name it never fully saw
+    results.append(
+        run_cli(
+            "Path = safe.img\rFoo = bar\nSize = 4\nAttributes = A_ -rw-r--r--\n",
+            1,
+            None,
+        )
+    )
     return results
 
 
@@ -276,6 +310,19 @@ def real_archives():
         found, size, problems = listing.judge(stream)
         ok = bool(problems) and found is None
         print("%s  real archive, forged member name: %s" % ("ok  " if ok else "FAIL", problems or (found, size)))
+        results.append(ok)
+
+        carriage_name = "safe.img\rFoo = bar"
+        carriage_path = os.path.join(tmp, carriage_name)
+        with open(carriage_path, "wb") as handle:
+            handle.write(b"abcd")
+        carriage = os.path.join(tmp, "carriage.7z")
+        subprocess.run(
+            [seven, "a", "-snl", carriage, carriage_path], check=True, capture_output=True
+        )
+        found, size, problems = listing.judge(listing_of(carriage))
+        ok = bool(problems) and found is None
+        print("%s  real archive, carriage return in the name: %s" % ("ok  " if ok else "FAIL", problems or (found, size)))
         results.append(ok)
 
         link_dir = os.path.join(tmp, "d")
