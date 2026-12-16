@@ -189,6 +189,24 @@ case(
 )
 
 case(
+    "a release tag whose date does not exist: fail loudly",
+    rss(*DEFAULT_ITEMS),
+    [release("v2026.99.99-lineage23.2-libhwui1", notes(md5="a" * 32))],
+    2,
+    {},
+    want_stderr="not a real calendar date",
+)
+
+case(
+    "a release tag dated far in the future: fail loudly",
+    rss(*DEFAULT_ITEMS),
+    [release("v2027.06.01-lineage23.2-libhwui1", notes(md5="a" * 32))],
+    2,
+    {},
+    want_stderr="more than 30 days after",
+)
+
+case(
     "a tag with trailing text is not one of ours",
     rss(*DEFAULT_ITEMS),
     [release("v2026.05.24-lineage23.2-libhwui1-extra", notes(md5="a" * 32))],

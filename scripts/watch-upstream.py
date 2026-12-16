@@ -176,7 +176,7 @@ def read_upstream(path, today=None):
     return best
 
 
-def read_released(path):
+def read_released(path, today=None):
     """Every release that names an upstream build, and every counter it holds."""
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -199,9 +199,22 @@ def read_released(path):
         if not match:
             continue
         found = NOTES_MD5_RE.search(release.get("body") or "")
+        date = "".join(match.group(1, 2, 3))
+        # the same date checks the upstream feed gets: a release tagged with a
+        # date that does not exist, or one far in the future, would become the
+        # baseline and nothing dated before it would ever be built again
+        build_date = parse_date(date, "the date in release tag %s" % tag)
+        horizon = (today or utc_today()) + datetime.timedelta(days=MAX_FUTURE_DAYS)
+        if build_date > horizon:
+            die(
+                "release tag %s names %s, more than %d days after %s: it would be "
+                "taken as the newest build here and nothing dated before it would "
+                "ever be built again"
+                % (tag, build_date.isoformat(), MAX_FUTURE_DAYS, (today or utc_today()).isoformat())
+            )
         parsed.append(
             {
-                "date": "".join(match.group(1, 2, 3)),
+                "date": date,
                 "counter": int(match.group(4)),
                 "tag": tag,
                 "md5": found.group(1).lower() if found else None,
@@ -281,7 +294,7 @@ def main(argv):
         return 2
 
     upstream = read_upstream(positional[0], today)
-    released = read_released(positional[1])
+    released = read_released(positional[1], today)
     taken = dict(released["highest"])
     if len(positional) == 3 and positional[2] not in ("", "-"):
         for date, counter in read_tags(positional[2]).items():

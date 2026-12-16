@@ -60,6 +60,36 @@ PATCHED_BYTES=c8008052c9008052
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# The ext4 block size is read first, because everything below it (the library
+# dump, the block map, the write) is positioned with it: an image that reports
+# an impossible one has to stop here rather than be patched at a guessed offset.
+# bmap speaks in filesystem blocks, so the physical offset depends on the
+# image's own block size. Reading it from the superblock instead of assuming
+# 4096 is what lets this patch a build formatted with 1024 or 16384.
+BLOCK_SIZE=$(debugfs -R "stats" "$IMG" 2>/dev/null \
+  | sed -n 's/^Block size:[[:space:]]*\([0-9][0-9]*\).*$/\1/p' | head -n 1)
+case "${BLOCK_SIZE:-}" in
+  ''|*[!0-9]*)
+    BLOCK_SIZE=$BLOCK_SIZE_DEFAULT
+    echo "warning: could not read the ext4 block size from $IMG; assuming $BLOCK_SIZE" >&2
+    ;;
+  *)
+    if [ "$BLOCK_SIZE" -lt 1024 ] || [ "$BLOCK_SIZE" -gt 65536 ] \
+      || [ $((BLOCK_SIZE & (BLOCK_SIZE - 1))) -ne 0 ]; then
+      # a readable but impossible block size is not something to guess past:
+      # 4096 here would send the write to the wrong block and the readback
+      # would fail on an image that is fine
+      echo "refusing to patch: $IMG reports an ext4 block size of $BLOCK_SIZE," >&2
+      echo "which is not a plausible ext4 block size, so the physical offset" >&2
+      echo "cannot be computed from it." >&2
+      exit 1
+    else
+      echo "image ext4 block size: $BLOCK_SIZE (read from the superblock)"
+    fi
+    ;;
+esac
+
+
 debugfs -R "dump $LIB_PATH $work/libhwui.so" "$IMG" >/dev/null 2>&1
 
 if [ "$DERIVE" = 1 ]; then
@@ -95,28 +125,6 @@ else
     exit 1
   fi
 fi
-
-# bmap speaks in filesystem blocks, so the physical offset depends on the
-# image's own block size. Reading it from the superblock instead of assuming
-# 4096 is what lets this patch a build formatted with 1024 or 16384.
-BLOCK_SIZE=$(debugfs -R "stats" "$IMG" 2>/dev/null \
-  | sed -n 's/^Block size:[[:space:]]*\([0-9][0-9]*\).*$/\1/p' | head -n 1)
-case "${BLOCK_SIZE:-}" in
-  ''|*[!0-9]*)
-    BLOCK_SIZE=$BLOCK_SIZE_DEFAULT
-    echo "warning: could not read the ext4 block size from $IMG; assuming $BLOCK_SIZE" >&2
-    ;;
-  *)
-    if [ "$BLOCK_SIZE" -lt 1024 ] || [ "$BLOCK_SIZE" -gt 65536 ] \
-      || [ $((BLOCK_SIZE & (BLOCK_SIZE - 1))) -ne 0 ]; then
-      echo "warning: $IMG reports an implausible ext4 block size ($BLOCK_SIZE);" >&2
-      echo "warning: assuming $BLOCK_SIZE_DEFAULT" >&2
-      BLOCK_SIZE=$BLOCK_SIZE_DEFAULT
-    else
-      echo "image ext4 block size: $BLOCK_SIZE (read from the superblock)"
-    fi
-    ;;
-esac
 
 fsblock=$((TARGET / BLOCK_SIZE))
 inblock=$((TARGET % BLOCK_SIZE))

@@ -101,8 +101,8 @@ bl   ...              5d e2 0d 94
 
 `mov w8, #0x16` on its own is not unique: it appears 46 times in the v2026.05.24 library.
 That whole run appears exactly once, so there is nothing to choose between, and a byte
-pattern that happens to match somewhere else, in a data section or at an odd offset, is
-rejected before it can be mistaken for the site. Zero matches or more than one is a hard
+pattern that happens to match somewhere else, outside executable code or at an odd offset,
+is rejected before it can be mistaken for the site. Zero matches or more than one is a hard
 failure, and the patched library must differ from the original in exactly one byte. The
 before and after hashes are taken from that image and printed to the log, because a new
 build has no hashes yet to compare against.
@@ -138,8 +138,11 @@ taken anyway.
 
 The build also reads the archive's entry list before extracting anything: exactly one
 regular `.img` at a relative path, no symlinks, no hard links, no directories, no
-absolute paths, no `..`. It extracts outside the checkout, and the checkout it runs from
-does not keep the write token in `.git/config`.
+absolute paths, no `..`. The listing is read as a rigid format rather than repaired,
+because 7-Zip prints a member's name into the middle of its own listing and a name
+carrying newlines can print extra fields; and what lands on disk is then checked against
+the name and the size the listing gave. It extracts outside the checkout, and the
+checkout it runs from does not keep the write token in `.git/config`.
 
 GitHub disables a scheduled workflow in a public repository after 60 days without
 repository activity, and a disabled watcher opens no failure issue because it never runs.

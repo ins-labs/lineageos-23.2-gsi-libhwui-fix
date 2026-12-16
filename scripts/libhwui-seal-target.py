@@ -56,9 +56,15 @@ PF_X = 0x1
 EHDR_SIZE = 64
 PHDR_SIZE = 56
 
-# 32-bit `ands` (immediate), which is `tst <Wn>, #imm` when Rd is wzr
-ANDS_IMM_MASK = 0x7F800000
+# 32-bit `ands` (immediate), which is `tst <Wn>, #imm` when Rd is wzr. The mask
+# keeps bit 31, so a 64-bit `ands` (0xf2...) is not mistaken for this one.
+ANDS_IMM_MASK = 0xFF800000
 ANDS_IMM = 0x72000000
+WZR = 31
+# the immediate forms that write a register and set no flags: movz, movn, movk
+# and orr-immediate, which is how a compiler writes `mov wN, #imm`
+NO_FLAG_IMM = (0x52800000, 0x12800000, 0x72800000, 0x32000000)
+NO_FLAG_MASK = 0x7F800000
 # `bl <imm26>`
 BL_MASK = 0xFC000000
 BL = 0x94000000
@@ -177,19 +183,42 @@ def check_site(data, site, segments):
             "the sequence at 0x%x is not 4-byte aligned (%d mod %d), so it is not "
             "an instruction" % (site, site % ALIGN, ALIGN)
         )
-    if not any(start <= site and site + INSN <= start + size for start, size in segments):
+
+    delta = next(d for d in CSEL_OFFSETS if data[site + d : site + d + INSN] == CSEL_NE)
+    # the whole run has to be code: the tst before it, and the bl after the csel.
+    # Checking only the mov would let a candidate that starts a segment take its
+    # tst from the tail of the previous one and its bl from whatever follows.
+    span_start = site - INSN
+    span_end = site + delta + 2 * INSN
+    if not any(
+        start <= span_start and span_end <= start + size for start, size in segments
+    ):
         return (
-            "the sequence at 0x%x is not inside an executable PT_LOAD segment"
-            % site
+            "the sequence at 0x%x runs from 0x%x to 0x%x, which is not inside one "
+            "executable PT_LOAD segment" % (site, span_start, span_end)
         )
+
     before = word_at(data, site - INSN)
-    if before is None or (before & ANDS_IMM_MASK) != ANDS_IMM:
+    if (
+        before is None
+        or (before & ANDS_IMM_MASK) != ANDS_IMM
+        or (before & 0x1F) != WZR
+    ):
         return (
-            "the instruction before the sequence at 0x%x is %s, not the tst/ands "
-            "immediate that sets the condition the csel reads"
+            "the instruction before the sequence at 0x%x is %s, not the 32-bit tst "
+            "(ands to wzr, immediate) that sets the condition the csel reads"
             % (site, "missing" if before is None else "0x%08x" % before)
         )
-    delta = next(d for d in CSEL_OFFSETS if data[site + d : site + d + INSN] == CSEL_NE)
+
+    for offset in range(site + 2 * INSN, site + delta, INSN):
+        middle = word_at(data, offset)
+        if middle is None or (middle & NO_FLAG_MASK) not in NO_FLAG_IMM:
+            return (
+                "the instruction at 0x%x between the seal value and the csel is %s, "
+                "not a mov-immediate; anything that sets flags there would make a "
+                "lookalike indistinguishable" % (offset, "missing" if middle is None else "0x%08x" % middle)
+            )
+
     after = word_at(data, site + delta + INSN)
     if after is None or (after & BL_MASK) != BL:
         return (

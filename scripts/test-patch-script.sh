@@ -20,8 +20,9 @@ patch_script="$here/../patch-libhwui-seal.sh"
 
 for tool in mke2fs debugfs python3 sha256sum od cmp; do
   if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "skip: $tool is not installed, so the image tests cannot run"
-    exit 0
+    echo "FAIL: $tool is not installed, so the image cases cannot run."
+    echo "      a skip here is not a pass: the block-size path would go untested."
+    exit 1
   fi
 done
 
@@ -57,6 +58,7 @@ PY
 echo "fixture library: target byte $target"
 
 failures=0
+passed=0
 for block_size in 4096 1024 16384; do
   root="$tmp/root-$block_size"
   mkdir -p "$root/system/lib64"
@@ -65,8 +67,9 @@ for block_size in 4096 1024 16384; do
   blocks=$((16 * 1024 * 1024 / block_size))
   if ! mke2fs -q -F -t ext4 -b "$block_size" -d "$root" "$image" "$blocks" \
     >"$tmp/mke2fs.log" 2>&1; then
-    echo "skip: mke2fs cannot make a $block_size-byte-block ext4 image here"
-    sed -n '1,3p' "$tmp/mke2fs.log"
+    echo "FAIL  block size $block_size: mke2fs could not make the image"
+    sed -n '1,5p' "$tmp/mke2fs.log"
+    failures=$((failures + 1))
     continue
   fi
 
@@ -95,11 +98,47 @@ for block_size in 4096 1024 16384; do
     continue
   fi
   echo "ok    block size $block_size: one byte changed, at the located offset"
+  passed=$((passed + 1))
 done
 
-if [ "$failures" -ne 0 ]; then
+# a readable but impossible block size has to stop the run, not fall back to
+# 4096: 4096 would send the write to the wrong block and fail on a fine image.
+# A shim on PATH reports one, because a real superblock cannot hold one.
+image="$tmp/system-4096.img"
+if [ -f "$image" ]; then
+  shim="$tmp/shim"
+  mkdir -p "$shim"
+  real_debugfs=$(command -v debugfs)
+  {
+    echo '#!/bin/sh'
+    echo 'case "$*" in'
+    echo '  *stats*) echo "Block size:               3000"; exit 0 ;;'
+    echo 'esac'
+    echo "exec $real_debugfs \"\$@\""
+  } > "$shim/debugfs"
+  chmod +x "$shim/debugfs"
+  cp "$image" "$tmp/bad-block-size.img"
+  before=$(sha256sum "$tmp/bad-block-size.img" | cut -d' ' -f1)
+  out="$tmp/patch-bad-block-size.log"
+  if PATH="$shim:$PATH" bash "$patch_script" --derive "$tmp/bad-block-size.img" >"$out" 2>&1; then
+    echo "FAIL  an impossible block size was accepted instead of refused"
+    failures=$((failures + 1))
+  elif ! grep -q "refusing to patch" "$out"; then
+    echo "FAIL  an impossible block size was refused for the wrong reason"
+    sed -n '1,10p' "$out"
+    failures=$((failures + 1))
+  elif [ "$(sha256sum "$tmp/bad-block-size.img" | cut -d' ' -f1)" != "$before" ]; then
+    echo "FAIL  an impossible block size was refused, but the image was written first"
+    failures=$((failures + 1))
+  else
+    echo "ok    an impossible block size: refused, nothing written"
+    passed=$((passed + 1))
+  fi
+fi
+
+if [ "$failures" -ne 0 ] || [ "$passed" -ne 4 ]; then
   echo
-  echo "$failures image case(s) failed"
+  echo "$failures image case(s) failed and $passed of 4 passed"
   exit 1
 fi
 echo
