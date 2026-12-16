@@ -47,7 +47,9 @@ LIB_PATH=/system/lib64/libhwui.so
 ORIG_SHA=40524b354fe4c14e42a2580dda763d0a9616d7f18f50f247d2e4404830e4ca58
 PATCHED_SHA=14129cc56abdfc300ecfd264a393fdb277a67b26dbffb6818694d913b6b6a544
 TARGET=$((0x5ba21d))
-BLOCK_SIZE=4096
+# The ext4 block size is read from the image itself below; this is only the
+# fallback for an image whose superblock will not report one.
+BLOCK_SIZE_DEFAULT=4096
 # `mov w8, #0x16` appears 46 times in the v2026.05.24 library. The band is wide
 # on purpose: it only has to catch a library that is a different animal.
 BARE_MIN=20
@@ -57,6 +59,36 @@ PATCHED_BYTES=c8008052c9008052
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+# The ext4 block size is read first, because everything below it (the library
+# dump, the block map, the write) is positioned with it: an image that reports
+# an impossible one has to stop here rather than be patched at a guessed offset.
+# bmap speaks in filesystem blocks, so the physical offset depends on the
+# image's own block size. Reading it from the superblock instead of assuming
+# 4096 is what lets this patch a build formatted with 1024 or 16384.
+BLOCK_SIZE=$(debugfs -R "stats" "$IMG" 2>/dev/null \
+  | sed -n 's/^Block size:[[:space:]]*\([0-9][0-9]*\).*$/\1/p' | head -n 1)
+case "${BLOCK_SIZE:-}" in
+  ''|*[!0-9]*)
+    BLOCK_SIZE=$BLOCK_SIZE_DEFAULT
+    echo "warning: could not read the ext4 block size from $IMG; assuming $BLOCK_SIZE" >&2
+    ;;
+  *)
+    if [ "$BLOCK_SIZE" -lt 1024 ] || [ "$BLOCK_SIZE" -gt 65536 ] \
+      || [ $((BLOCK_SIZE & (BLOCK_SIZE - 1))) -ne 0 ]; then
+      # a readable but impossible block size is not something to guess past:
+      # 4096 here would send the write to the wrong block and the readback
+      # would fail on an image that is fine
+      echo "refusing to patch: $IMG reports an ext4 block size of $BLOCK_SIZE," >&2
+      echo "which is not a plausible ext4 block size, so the physical offset" >&2
+      echo "cannot be computed from it." >&2
+      exit 1
+    else
+      echo "image ext4 block size: $BLOCK_SIZE (read from the superblock)"
+    fi
+    ;;
+esac
+
 
 debugfs -R "dump $LIB_PATH $work/libhwui.so" "$IMG" >/dev/null 2>&1
 

@@ -18,6 +18,14 @@ name: Watch upstream GSI for a new build
 # SourceForge has no webhook, so this is a schedule rather than an event. If a run
 # cannot read upstream, or the build fails, the run fails and GitHub says so, and
 # the last job opens an issue so the failure reaches a person rather than a log.
+#
+# The planned tag is checked against the tags that already exist, not only
+# against releases: a draft release or a bare tag holds its name just the same,
+# and planning one that is taken would only fail later at the publish step.
+#
+# GitHub disables a schedule in a public repository after 60 days without
+# repository activity, so keepalive.yml commits once a month to keep this one
+# armed; see the README.
 
 on:
   schedule:
@@ -68,12 +76,22 @@ jobs:
             -o "$RUNNER_TEMP/releases.json" \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/releases?per_page=100"
 
+      - name: Read the tags this repository already has
+        run: |
+          set -euo pipefail
+          # a tag can exist without a release behind it, and it still holds its
+          # name; the read needs no token on a public repository
+          git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" \
+            > "$RUNNER_TEMP/tags.txt"
+          echo "tags: $(wc -l < "$RUNNER_TEMP/tags.txt")"
+
       - name: Decide whether to build
         id: decide
         run: |
           set -euo pipefail
           python3 scripts/watch-upstream.py \
-            "$RUNNER_TEMP/upstream.xml" "$RUNNER_TEMP/releases.json" >> "$GITHUB_OUTPUT"
+            "$RUNNER_TEMP/upstream.xml" "$RUNNER_TEMP/releases.json" \
+            "$RUNNER_TEMP/tags.txt" >> "$GITHUB_OUTPUT"
 
       - name: Write the run summary
         if: always()

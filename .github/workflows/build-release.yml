@@ -16,6 +16,10 @@ name: Build patched image release
 #
 # Every input reaches the shell through `env:` and is quoted there, so a value
 # that came from upstream's feed cannot become part of a command.
+#
+# The archive is third-party input too: its entry list is read and judged
+# before anything is extracted, it is extracted outside the checkout, and the
+# publish step refuses a tag that already exists as a release or as a ref.
 
 on:
   workflow_dispatch:
@@ -99,7 +103,12 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # pinned by commit, and without leaving the write token in .git/config:
+      # a third-party archive is unpacked later in this job, and nothing it
+      # drops should be able to read a credential out of the checkout
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Resolve run parameters
         env:
@@ -129,6 +138,75 @@ jobs:
             echo "DERIVE=1" >> "$GITHUB_ENV"
             echo "::notice::no expected hashes given: the patch target and the hashes will be derived from this image"
           fi
+
+      - name: Check the release name is free
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # a name can be taken by a release, by a draft, or by a tag with no
+          # release behind it; all three would make `gh release create` fail
+          # after the download and the patch, so they are checked before either
+          # the whole tag has to match, and the date in it has to exist: a
+          # 2026.99.99 tag would otherwise be published as the newest build and
+          # nothing dated before it would ever be built again
+          if [[ ! "$TAG" =~ ^v([0-9]{4})\.([0-9]{2})\.([0-9]{2})-lineage23\.2-libhwui([0-9]+)$ ]]; then
+            echo "refusing to publish: $TAG is not vYYYY.MM.DD-lineage23.2-libhwuiN" >&2
+            exit 1
+          fi
+          date_part="${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}"
+          parsed=$(date -u -d "$date_part" +%Y-%m-%d 2>/dev/null || true)
+          if [ "$parsed" != "$date_part" ]; then
+            echo "refusing to publish: $TAG names $date_part, which is not a real calendar date" >&2
+            exit 1
+          fi
+          # the whole list, read with this job's write token: a draft release is
+          # invisible to a read-only token, its tag does not exist as a ref yet,
+          # and the per-tag endpoint answers 404 for it, so the list is the only
+          # place a draft shows up. This runs before the download, so a name a
+          # draft already holds costs nothing instead of a full build.
+          code=$(curl -sS -o "$RUNNER_TEMP/releases.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          if [ "$code" != "200" ]; then
+            echo "cannot read this repository's releases (HTTP $code): refusing to publish" >&2
+            cat "$RUNNER_TEMP/releases.json" >&2 || true
+            exit 1
+          fi
+          taken=$(python3 - "$RUNNER_TEMP/releases.json" "$TAG" <<'PY'
+          import json
+          import sys
+
+          path, tag = sys.argv[1], sys.argv[2]
+          releases = json.load(open(path, encoding="utf-8"))
+          if len(releases) >= 100:
+              print("unknown")
+              raise SystemExit(0)
+          for release in releases:
+              if (release.get("tag_name") or "") == tag:
+                  print("draft" if release.get("draft") else "published")
+                  break
+          PY
+          )
+          case "$taken" in
+            "") echo "no release, draft or published, holds the tag $TAG" ;;
+            unknown)
+              echo "the release list came back at its page size, so whether $TAG is taken cannot be told: refusing to publish" >&2
+              exit 1
+              ;;
+            *)
+              echo "refusing to publish: a $taken release already holds the tag $TAG" >&2
+              exit 1
+              ;;
+          esac
+          existing=$(git ls-remote --tags "https://github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG")
+          if [ -n "$existing" ]; then
+            echo "refusing to publish: a tag ref already exists for $TAG" >&2
+            exit 1
+          fi
+          echo "the name $TAG is free"
 
       - name: Check tooling
         run: |
@@ -184,6 +262,16 @@ jobs:
           fi
           echo "source archive md5 matches upstream"
 
+      - name: Check the archive's entries before extracting anything
+        run: |
+          set -euo pipefail
+          # the archive is third-party input, and extracting it is what runs its
+          # paths; a symlink or a `..` entry followed by a path through it writes
+          # wherever it likes, so the entry list is read and judged first
+          7z l -slt -ba source.7z > "$RUNNER_TEMP/archive-listing.txt"
+          python3 scripts/check-archive-listing.py "$RUNNER_TEMP/archive-listing.txt" \
+            >> "$GITHUB_ENV"
+
       - name: Extract system image
         run: |
           set -euo pipefail
@@ -203,13 +291,43 @@ jobs:
             exit 1
           fi
           echo "patch script and locator unchanged by the extraction"
-          count=$( (ls -1 "$dest"/*.img 2>/dev/null || true) | wc -l )
-          if [ "$count" != "1" ]; then
-            echo "expected exactly one .img in the archive, found $count" >&2
-            ls -l "$dest"
+          # the entry list was judged before extraction; this is the belt to that
+          # braces, because it looks at what actually landed on disk: one file,
+          # the name the listing approved, the size the listing gave. A name that
+          # printed itself as a listing cannot survive this, because the file on
+          # disk carries the bytes of the name it really has.
+          odd=$(find "$dest" -mindepth 1 ! -type f -print)
+          if [ -n "$odd" ]; then
+            echo "the extraction produced something that is not a regular file:" >&2
+            echo "$odd" >&2
             exit 1
           fi
-          img=$(ls -1 "$dest"/*.img)
+          files=$(find "$dest" -mindepth 1 -type f -print)
+          count=$(printf '%s\n' "$files" | grep -c . || true)
+          if [ "$count" != "1" ]; then
+            echo "expected exactly one file from the archive, found $count" >&2
+            ls -l "$dest" >&2
+            exit 1
+          fi
+          img=$files
+          if [ "$(basename "$img")" != "$ARCHIVE_MEMBER" ]; then
+            echo "the archive extracted $(basename "$img" | od -c | head -3)" >&2
+            echo "but the listing approved $ARCHIVE_MEMBER: refusing to continue" >&2
+            exit 1
+          fi
+          case "$img" in
+            *.img) ;;
+            *)
+              echo "the extracted file is not an .img: $img" >&2
+              exit 1
+              ;;
+          esac
+          size=$(stat -c %s "$img")
+          if [ "$size" != "$ARCHIVE_MEMBER_SIZE" ]; then
+            echo "the extracted file is $size bytes, but the listing said $ARCHIVE_MEMBER_SIZE: refusing to continue" >&2
+            exit 1
+          fi
+          echo "extracted $ARCHIVE_MEMBER, $size bytes, as the listing described it"
           echo "IMG=$img" >> "$GITHUB_ENV"
           ls -l "$img"
 
